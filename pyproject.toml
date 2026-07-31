@@ -57,6 +57,9 @@ ignore = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+markers = [
+    "integration: needs the docker stack up (docker compose up -d)",
+]
 testpaths = ["packages", "services", "strategies", "tests"]
 filterwarnings = ["error"]
 
