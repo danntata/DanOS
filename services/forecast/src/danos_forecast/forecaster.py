@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
+from danos_contracts.events import KronosForecast
 from danos_data.providers import Candle
 
 
@@ -92,6 +93,34 @@ class Forecast:
 
     def suggested_target(self, *, long: bool) -> Decimal:
         return self.high_p95 if long else self.low_p05
+
+    def to_event(self, *, snapshot_id: str) -> KronosForecast:
+        """The bus form of this forecast.
+
+        `edge_score` is COMPUTED here rather than carried as a field, so the
+        published event and the local object can never disagree about which
+        candidate ranks highest. `snapshot_id` is supplied by the caller because
+        a forecast is always of a specific stored window - the pointer, not the
+        bars, is what travels.
+        """
+        return KronosForecast(
+            snapshot_id=snapshot_id,
+            symbol=self.symbol,
+            model=self.model,
+            horizon_bars=self.horizon_bars,
+            sample_count=self.sample_count,
+            p10=self.p10,
+            p50=self.p50,
+            p90=self.p90,
+            low_p05=self.low_p05,
+            high_p95=self.high_p95,
+            direction_prob_up=self.direction_prob_up,
+            expected_move_pct=self.expected_move_pct,
+            dispersion=self.dispersion,
+            regime=self.regime,
+            edge_score=self.edge_score,
+            latency_ms=self.latency_ms,
+        )
 
     def size_multiplier(self, *, max_dispersion: float) -> float:
         """Scale size by how predictable the market currently is. Never above 1.0.

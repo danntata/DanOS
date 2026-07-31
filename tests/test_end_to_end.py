@@ -4,14 +4,14 @@ Every other test suite proves one component. This proves they compose - which is
 a different claim, and the one that matters. It walks a real signal through the
 real objects:
 
-    bars ──► Kronos forecast ──► consensus ──► desk ──► L3 ──► broker ──► fill
-                                                  │
-                                                  └──► or a recorded refusal
+    bars ──► Kronos forecast ──► decision ──► desk ──► L3 ──► broker ──► fill
+                                     │            │
+                            ranker/governor/       └──► or a recorded refusal
+                            council/consensus
 
-The decision service (M3) is not built yet, so consensus is assembled here from
-the forecast exactly as `decision` will assemble it. That seam is deliberate and
-visible: when M3 lands, it replaces `_consensus_from_forecast` and nothing else
-in this file changes.
+M3 has landed, so the consensus step is the REAL decision service now - the
+hand-written seam that used to stand in for it is gone. Everything in this file
+runs through `run_cycle`.
 
 WHAT THIS FILE IS REALLY FOR: proving that with no LLM configured - which is the
 actual state of the system today - DanOS runs the whole pipeline and REFUSES to
@@ -39,6 +39,13 @@ from danos_contracts import (
 from danos_contracts.events import ConsensusScore
 from danos_data.ports import FakeBus
 from danos_data.providers import Candle, infer_asset_class
+from danos_decision import (
+    FakeCouncil,
+    ModelPricing,
+    RankingPolicy,
+    TokenGovernor,
+    run_cycle,
+)
 from danos_desk import (
     DemotionThresholds,
     DeskBelief,
@@ -69,26 +76,29 @@ def rising_tape(n: int = 60, start: str = "3350", step: str = "0.5") -> list[Can
     ]
 
 
-def _consensus_from_forecast(f: Forecast, *, has_llm: bool) -> ConsensusScore:
-    """What the M3 decision service will do. Written here so the seam is visible.
+async def _consensus_from_forecast(f: Forecast, *, has_llm: bool) -> ConsensusScore:
+    """The REAL decision service. The M3 seam that used to live here is gone.
 
-    With no LLM configured there is no narrative to compare against, so the
-    outcome is KRONOS_ONLY - one epistemology, not two. The divergence rule has
-    nothing to divide against, and the mandate decides independently whether
-    that is tradeable.
+    `has_llm=False` passes no council at all, which is the system's actual
+    configuration today: no provider in the vault means no debate, no tokens,
+    and a kronos_only outcome that the mandate must explicitly accept.
     """
-    long = f.direction_prob_up > 0.5
-    return ConsensusScore(
-        symbol=f.symbol,
-        outcome=ConsensusOutcome.AGREEMENT if has_llm else ConsensusOutcome.KRONOS_ONLY,
-        action=Side.BUY if long else Side.SELL,
-        confidence=f.direction_confidence,
-        size_multiplier=f.size_multiplier(max_dispersion=MAX_DISPERSION),
-        suggested_stop=f.suggested_stop(long=long),
-        suggested_target=f.suggested_target(long=long),
-        kronos_direction_prob_up=f.direction_prob_up,
-        narrative_confidence=0.80 if has_llm else None,
+    result = await run_cycle(
+        [f.to_event(snapshot_id="e2e-snapshot")],
+        policy=RankingPolicy(min_edge_score=0.0, max_debates_per_cycle=5),
+        governor=TokenGovernor(
+            pricing=ModelPricing(input_per_mtok=Decimal(3), output_per_mtok=Decimal(15)),
+            hard_cap_usd_per_day=Decimal("1.00"),
+            per_debate_ceiling_usd=Decimal("0.30"),
+            typical_debate_cost_usd=Decimal("0.05"),
+        ),
+        # A council that agrees with the rising tape. The disagreement paths are
+        # proven in the decision service's own suite; here the question is only
+        # whether the pieces compose.
+        council=FakeCouncil(stance=Side.BUY, confidence=0.80) if has_llm else None,
+        max_dispersion=MAX_DISPERSION,
     )
+    return result.scores[0]
 
 
 def _mandate(*, accept_kronos_only: bool = False) -> Mandate:
@@ -155,10 +165,30 @@ class TestPipelineComposes:
         assert f.edge_score > 0
         assert f.dispersion < MAX_DISPERSION
 
-        c = _consensus_from_forecast(f, has_llm=True)
+        c = await _consensus_from_forecast(f, has_llm=True)
         assert c.action is Side.BUY
         assert c.suggested_stop is not None
         assert c.suggested_stop < c.suggested_target  # type: ignore[operator]
+
+        # `action is BUY` alone would still hold if the council silently
+        # stopped running, so assert the two-epistemology outcome directly.
+        # AGREEMENT is unreachable without a verdict.
+        assert c.outcome is ConsensusOutcome.AGREEMENT
+        assert c.narrative_confidence is not None
+
+    async def test_the_two_configurations_reach_different_outcomes(self) -> None:
+        """With a council and without one, the same tape must not produce the
+        same verdict - otherwise the council is decorative."""
+        tape = rising_tape()
+        f = await FakeForecaster(drift=0.004, spread=0.001).forecast(
+            "XAUUSD", tape, horizon_bars=12, sample_count=30
+        )
+        with_llm = await _consensus_from_forecast(f, has_llm=True)
+        without = await _consensus_from_forecast(f, has_llm=False)
+
+        assert with_llm.outcome is ConsensusOutcome.AGREEMENT
+        assert without.outcome is ConsensusOutcome.KRONOS_ONLY
+        assert without.narrative_confidence is None
 
     async def test_asset_class_flows_from_the_symbol(self) -> None:
         assert infer_asset_class("XAUUSD") is AssetClass.METAL
@@ -177,7 +207,7 @@ class TestNoLlmIsSafeNotBroken:
             "XAUUSD", tape, horizon_bars=12, sample_count=30
         )
         out = await svc.handle(
-            _consensus_from_forecast(f, has_llm=False),
+            await _consensus_from_forecast(f, has_llm=False),
             entry_price=tape[-1].close,
             dispersion=f.dispersion,
             asset_class=AssetClass.METAL,
@@ -201,7 +231,7 @@ class TestNoLlmIsSafeNotBroken:
             "XAUUSD", tape, horizon_bars=12, sample_count=30
         )
         out = await svc.handle(
-            _consensus_from_forecast(f, has_llm=False),
+            await _consensus_from_forecast(f, has_llm=False),
             entry_price=tape[-1].close,
             dispersion=f.dispersion,
             asset_class=AssetClass.METAL,
@@ -221,7 +251,7 @@ class TestFullChainWithConsensus:
             "XAUUSD", tape, horizon_bars=12, sample_count=30
         )
         out = await svc.handle(
-            _consensus_from_forecast(f, has_llm=True),
+            await _consensus_from_forecast(f, has_llm=True),
             entry_price=tape[-1].close,
             dispersion=f.dispersion,
             asset_class=AssetClass.METAL,
@@ -247,7 +277,7 @@ class TestFullChainWithConsensus:
             "XAUUSD", tape, horizon_bars=12, sample_count=30
         )
         await svc.handle(
-            _consensus_from_forecast(f, has_llm=True),
+            await _consensus_from_forecast(f, has_llm=True),
             entry_price=tape[-1].close,
             dispersion=f.dispersion,
             asset_class=AssetClass.METAL,
@@ -266,7 +296,7 @@ class TestFullChainWithConsensus:
             "XAUUSD", tape, horizon_bars=12, sample_count=30
         )
         out = await svc.handle(
-            _consensus_from_forecast(f, has_llm=True),
+            await _consensus_from_forecast(f, has_llm=True),
             entry_price=tape[-1].close,
             dispersion=f.dispersion,
             asset_class=AssetClass.METAL,
@@ -295,7 +325,7 @@ class TestDispersionGovernsSize:
             "XAUUSD", tape, horizon_bars=12, sample_count=30
         )
         out = await svc.handle(
-            _consensus_from_forecast(f, has_llm=True),
+            await _consensus_from_forecast(f, has_llm=True),
             entry_price=tape[-1].close,
             dispersion=f.dispersion,
             asset_class=AssetClass.METAL,
@@ -321,7 +351,7 @@ class TestReplayAccumulatesEvidence:
         for _ in range(25):
             f = await forecaster.forecast("XAUUSD", tape, horizon_bars=12, sample_count=30)
             await svc.handle(
-                _consensus_from_forecast(f, has_llm=True),
+                await _consensus_from_forecast(f, has_llm=True),
                 entry_price=tape[-1].close,
                 dispersion=f.dispersion,
                 asset_class=AssetClass.METAL,
@@ -350,7 +380,7 @@ class TestReplayAccumulatesEvidence:
         for _ in range(40):
             f = await forecaster.forecast("XAUUSD", tape, horizon_bars=12, sample_count=30)
             out = await svc.handle(
-                _consensus_from_forecast(f, has_llm=True),
+                await _consensus_from_forecast(f, has_llm=True),
                 entry_price=tape[-1].close,
                 dispersion=f.dispersion,
                 asset_class=AssetClass.METAL,
@@ -391,7 +421,7 @@ class TestReplayAccumulatesEvidence:
         for _ in range(10):
             f = await forecaster.forecast("XAUUSD", tape, horizon_bars=12, sample_count=30)
             out = await svc.handle(
-                _consensus_from_forecast(f, has_llm=True),
+                await _consensus_from_forecast(f, has_llm=True),
                 entry_price=tape[-1].close,
                 dispersion=f.dispersion,
                 asset_class=AssetClass.METAL,
@@ -414,7 +444,7 @@ class TestStaleDataStopsTheDesk:
             "XAUUSD", tape, horizon_bars=12, sample_count=30
         )
         out = await svc.handle(
-            _consensus_from_forecast(f, has_llm=True),
+            await _consensus_from_forecast(f, has_llm=True),
             entry_price=tape[-1].close,
             dispersion=f.dispersion,
             asset_class=AssetClass.METAL,
