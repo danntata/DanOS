@@ -20,6 +20,7 @@ from danos_decision.governor import (
     SpendLedger,
     TokenGovernor,
 )
+from danos_decision.llm import LlmConfig, LlmCouncil, load_llm_config
 from danos_decision.loop import (
     CycleResult,
     DebateOutcome,
@@ -47,6 +48,8 @@ __all__ = [
     "FakeCouncil",
     "Grant",
     "GrantDecision",
+    "LlmConfig",
+    "LlmCouncil",
     "ModelPricing",
     "RankedCandidate",
     "RankingPolicy",
@@ -56,6 +59,7 @@ __all__ = [
     "classify",
     "debated",
     "kronos_only",
+    "load_llm_config",
     "rank",
     "run_cycle",
     "summarize",

@@ -290,12 +290,14 @@ source = { editable = "services/decision" }
 dependencies = [
     { name = "danos-contracts" },
     { name = "danos-data" },
+    { name = "httpx" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "danos-contracts", editable = "packages/contracts" },
     { name = "danos-data", editable = "services/data" },
+    { name = "httpx", specifier = ">=0.27" },
 ]
 
 [[package]]
