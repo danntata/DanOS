@@ -6,6 +6,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "danos-contracts",
     "danos-config",
+    "danos-slk",
 ]
 
 # Host Python may be newer, but PyTorch (forecast service) tracks 3.12.
@@ -15,11 +16,13 @@ dependencies = [
 members = [
     "packages/contracts",
     "services/config",
+    "packages/slk",
 ]
 
 [tool.uv.sources]
 danos-contracts = { workspace = true }
 danos-config = { workspace = true }
+danos-slk = { workspace = true }
 
 [dependency-groups]
 dev = [
@@ -42,7 +45,11 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"**/tests/**" = ["S105", "S106"]  # hardcoded test fixtures
+"**/tests/**" = [
+    "S105", "S106",  # hardcoded test fixtures
+    "N817",          # `Decimal as D` - a file of price literals reads better with it
+    "N802",          # test_wick_through_is_NOT_a_break: the caps ARE the point
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
