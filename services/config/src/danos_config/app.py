@@ -102,6 +102,28 @@ def get_state() -> VaultState:
 StateDep = Annotated[VaultState, Depends(get_state)]
 
 
+async def _revalidate_cohort(changed: object, state: VaultState) -> None:
+    """Re-run validation for every key sharing an interdependent validator.
+
+    Only MT5 is a cohort today. Keeping this generic over `validator` rather
+    than special-casing the three MT5 names means the next interdependent set
+    gets correct behaviour for free instead of repeating the bug.
+    """
+    from danos_config.registry import REGISTRY, ValidatorKind
+
+    kind = getattr(changed, "validator", None)
+    if kind is not ValidatorKind.MT5_LOGIN:
+        return
+
+    for peer in REGISTRY:
+        if peer.validator is not kind or not state.store.has(peer.name):
+            continue
+        value = state.store.get(peer.name)
+        if value is None:
+            continue
+        state.validation[peer.name] = await validate_key(peer, value, state.store)
+
+
 def create_app(store_dir: Path = STORE_DIR) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -144,7 +166,8 @@ def create_app(store_dir: Path = STORE_DIR) -> FastAPI:
             result = state.validation.get(s.name)
             if not is_set:
                 st = "optional" if s.optional else "not_set"
-            elif result is None:
+            elif result is None or not result.tested:
+                # "we did not check" must never render as "valid".
                 st = "untested"
             else:
                 st = "valid" if result.ok else "invalid"
@@ -184,6 +207,13 @@ def create_app(store_dir: Path = STORE_DIR) -> FastAPI:
 
         result = await validate_key(s, body.value, state.store)
         state.validation[name] = result
+
+        # Some keys are only meaningful as a SET. MT5 needs login + password +
+        # server before anything about it can be judged, so saving the third one
+        # must refresh the verdict on the first two - otherwise they sit at
+        # "invalid" from when the set was incomplete and stay there, which reads
+        # as a broken credential when nothing is wrong.
+        await _revalidate_cohort(s, state)
 
         # Audit: name, group, action, validity. NEVER the value.
         log.info(

@@ -294,7 +294,13 @@ class TestNoRevealByConstruction:
             and any(reads_a_secret(n) for n in body_excluding_nested(fn))
         }
 
-        sanctioned = {"_reload_redaction", "generate_env", "set_key", "clear_key"}
+        sanctioned = {
+            "_reload_redaction",  # rebuilds the redaction set
+            "generate_env",  # writes the 0600 runtime env services read at boot
+            "set_key",  # untracks the previous value before replacing it
+            "clear_key",  # untracks the value before deleting it
+            "_revalidate_cohort",  # re-checks interdependent keys (MT5 triple)
+        }
         assert callers <= sanctioned, (
             f"unsanctioned readers of plaintext secrets: {sorted(callers - sanctioned)}"
         )
@@ -310,3 +316,37 @@ class TestNoRevealByConstruction:
                 assert not any(
                     w in path.lower() for w in ("value", "secret", "reveal", "plaintext")
                 ), f"GET {path} looks like a retrieval route"
+
+
+class TestUntestedIsNotValid:
+    """A credential reporting "valid" when nothing verified it is false assurance.
+
+    This shipped: mt5_password rendered as VALID because ValidationResult.untested()
+    had ok=True and the UI mapped ok -> "valid". On a broker password that is the
+    difference between "we proved this works" and "we stored whatever you typed".
+    """
+
+    def test_untested_is_flagged_as_untested(self) -> None:
+        from danos_config.validators import ValidationResult
+
+        r = ValidationResult.untested("bridge verifies this at startup")
+        assert r.ok is True, "untested is not a failure"
+        assert r.tested is False, "but it must not claim to have been tested"
+
+    def test_passed_and_failed_are_both_tested(self) -> None:
+        from danos_config.validators import ValidationResult
+
+        assert ValidationResult.passed().tested is True
+        assert ValidationResult.failed("nope").tested is True
+
+    def test_the_three_states_are_distinguishable(self) -> None:
+        from danos_config.validators import ValidationResult
+
+        def render(r: ValidationResult) -> str:
+            if not r.tested:
+                return "untested"
+            return "valid" if r.ok else "invalid"
+
+        assert render(ValidationResult.passed()) == "valid"
+        assert render(ValidationResult.failed("x")) == "invalid"
+        assert render(ValidationResult.untested()) == "untested"

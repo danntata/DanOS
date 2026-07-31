@@ -27,18 +27,26 @@ TIMEOUT = httpx.Timeout(10.0)
 class ValidationResult:
     ok: bool
     detail: str
+    tested: bool = True
 
     @classmethod
     def passed(cls, detail: str = "verified") -> ValidationResult:
-        return cls(ok=True, detail=detail)
+        return cls(ok=True, detail=detail, tested=True)
 
     @classmethod
     def failed(cls, detail: str) -> ValidationResult:
-        return cls(ok=False, detail=detail)
+        return cls(ok=False, detail=detail, tested=True)
 
     @classmethod
     def untested(cls, detail: str = "no validator for this key") -> ValidationResult:
-        return cls(ok=True, detail=detail)
+        """NOT the same as passing.
+
+        `tested=False` exists because an earlier version returned ok=True here,
+        and the UI rendered it as "valid" - a credential reporting verified when
+        nothing had verified it. "We did not check" and "we checked and it is
+        good" must never render the same, least of all on a broker password.
+        """
+        return cls(ok=True, detail=detail, tested=False)
 
 
 async def validate_key(spec: KeySpec, value: str, store: SecretStore) -> ValidationResult:
