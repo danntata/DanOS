@@ -9,6 +9,7 @@ members = [
     "danos-config",
     "danos-contracts",
     "danos-data",
+    "danos-desk",
     "danos-forecast",
     "danos-slk",
 ]
@@ -171,6 +172,7 @@ dependencies = [
     { name = "danos-config" },
     { name = "danos-contracts" },
     { name = "danos-data" },
+    { name = "danos-desk" },
     { name = "danos-forecast" },
 ]
 
@@ -191,6 +193,7 @@ requires-dist = [
     { name = "danos-config", editable = "services/config" },
     { name = "danos-contracts", editable = "packages/contracts" },
     { name = "danos-data", editable = "services/data" },
+    { name = "danos-desk", editable = "services/desk" },
     { name = "danos-forecast", editable = "services/forecast" },
 ]
 
@@ -275,6 +278,23 @@ requires-dist = [
     { name = "danos-contracts", editable = "packages/contracts" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "redis", specifier = ">=5.2" },
+]
+
+[[package]]
+name = "danos-desk"
+version = "0.1.0"
+source = { editable = "services/desk" }
+dependencies = [
+    { name = "danos-broker" },
+    { name = "danos-contracts" },
+    { name = "danos-data" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "danos-broker", editable = "services/broker" },
+    { name = "danos-contracts", editable = "packages/contracts" },
+    { name = "danos-data", editable = "services/data" },
 ]
 
 [[package]]

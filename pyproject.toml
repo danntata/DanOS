@@ -9,6 +9,7 @@ dependencies = [
     "danos-data",
     "danos-forecast",
     "danos-broker",
+    "danos-desk",
 ]
 
 # Host Python may be newer, but PyTorch (forecast service) tracks 3.12.
@@ -21,6 +22,7 @@ members = [
     "services/data",
     "services/forecast",
     "services/broker",
+    "services/desk",
     "strategies/slk",
 ]
 
@@ -30,6 +32,7 @@ danos-config = { workspace = true }
 danos-data = { workspace = true }
 danos-forecast = { workspace = true }
 danos-broker = { workspace = true }
+danos-desk = { workspace = true }
 danos-slk = { workspace = true }
 
 [dependency-groups]
