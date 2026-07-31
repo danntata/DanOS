@@ -6,11 +6,11 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from conftest import CHEAP, FRONTIER, make_governor
 from danos_contracts import ConsensusOutcome, Side
 from danos_contracts.events import DebateVerdict, KronosForecast
 from danos_decision import (
     GrantDecision,
-    ModelPricing,
     RankingPolicy,
     TokenGovernor,
     build,
@@ -19,15 +19,6 @@ from danos_decision import (
     kronos_only,
     rank,
 )
-
-# Roughly frontier-tier pricing. Supplied per test, never a module default -
-# vendors differ by an order of magnitude.
-FRONTIER = ModelPricing(input_per_mtok=Decimal(3), output_per_mtok=Decimal(15))
-CHEAP = ModelPricing(input_per_mtok=Decimal("0.27"), output_per_mtok=Decimal("1.10"))
-
-# The yardstick the governor measures affordability against. One 8k-in/2k-out
-# debate at FRONTIER costs 0.054, so "typical" sits just under a real debate.
-TYPICAL = Decimal("0.05")
 
 
 def forecast(
@@ -66,24 +57,11 @@ def verdict(*, stance: Side | None = Side.BUY, confidence: float = 0.80) -> Deba
     )
 
 
-def governor(**over: object) -> TokenGovernor:
-    base: dict[str, object] = {
-        "pricing": FRONTIER,
-        "hard_cap_usd_per_day": Decimal("1.00"),
-    }
-    base.update(over)
-    # cap >= ceiling >= typical, so a test that lowers the cap gets a coherent
-    # config rather than a constructor error. Explicit overrides still win,
-    # which is what the validation tests rely on.
-    if "per_debate_ceiling_usd" not in base:
-        cap = base["hard_cap_usd_per_day"]
-        assert isinstance(cap, Decimal)
-        base["per_debate_ceiling_usd"] = min(Decimal("0.30"), cap)
-    if "typical_debate_cost_usd" not in base:
-        ceiling = base["per_debate_ceiling_usd"]
-        assert isinstance(ceiling, Decimal)
-        base["typical_debate_cost_usd"] = min(TYPICAL, ceiling)
-    return TokenGovernor(**base)  # type: ignore[arg-type]
+# See conftest.make_governor: cap >= ceiling >= typical is enforced by the
+# constructor, so lowering only the cap would be an incoherent config rather
+# than a small budget. Explicit overrides still win, which is what the
+# validation tests below rely on.
+governor = make_governor
 
 
 class TestGovernorGrantsBeforeSpending:
