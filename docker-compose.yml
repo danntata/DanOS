@@ -1,0 +1,150 @@
+# DanOS. One command boots it: ./scripts/bootstrap.sh && docker compose up -d
+#
+# Binding rule: NOTHING binds to 0.0.0.0. Every published port is pinned to the
+# loopback or the Tailscale interface via DANOS_BIND (default 127.0.0.1). There is
+# no public web surface, which removes an entire class of problem.
+#
+# Profiles:
+#   (default)   timescale, redis, config
+#   local-llm   + ollama, loaded on demand for a batched window then stopped.
+#               Ollama is ~3.5GB resident; running it always-on is what pushes a
+#               16GB box into swap once the MT5 bridge lands.
+
+name: ${PRODUCT_SLUG:-danos}
+
+x-restart: &restart
+  restart: unless-stopped
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  timescale:
+    <<: [*restart, *logging]
+    image: timescale/timescaledb:latest-pg16
+    environment:
+      POSTGRES_DB: ${DANOS_DB_NAME:-danos}
+      POSTGRES_USER: ${DANOS_DB_USER:-danos}
+      POSTGRES_PASSWORD: ${DANOS_DB_PASSWORD:?set in .env - bootstrap.sh generates one}
+      # Sized for an 8-16GB box that also runs PyTorch. Not a data warehouse.
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=timescaledb
+      - -c
+      - max_connections=50
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=128MB
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "${DANOS_BIND:-127.0.0.1}:${DANOS_DB_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DANOS_DB_USER:-danos} -d ${DANOS_DB_NAME:-danos}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        limits: { memory: 1500M }
+
+  redis:
+    <<: [*restart, *logging]
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - "256mb"
+      # noeviction: a full bus REJECTS writes rather than silently dropping events.
+      # The data service watches consumer lag and sheds cycles before it gets here.
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redisdata:/data
+    ports:
+      - "${DANOS_BIND:-127.0.0.1}:${DANOS_REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits: { memory: 320M }
+
+  config:
+    <<: [*restart, *logging]
+    build:
+      context: .
+      dockerfile: services/config/Dockerfile
+    environment:
+      DANOS_MASTER_KEY_FILE: /run/secrets/master.key
+      DANOS_DB_URL: postgresql://${DANOS_DB_USER:-danos}:${DANOS_DB_PASSWORD}@timescale:5432/${DANOS_DB_NAME:-danos}
+    volumes:
+      # Master key mounted READ-ONLY from the host, outside the image.
+      # Not in the image, not in the repo, not in backups.
+      - ${DANOS_MASTER_KEY_PATH:-./secrets/master.key}:/run/secrets/master.key:ro
+      # Host bind mounts, not named volumes: a named volume is created root:root
+      # and the vault (running as your uid) cannot chmod it to 0700. Bind mounts
+      # also make the nightly backup a plain directory copy.
+      - ./data/vault:/data/vault
+      - ./data/runtime:/data/runtime
+    ports:
+      - "${DANOS_BIND:-127.0.0.1}:${DANOS_CONFIG_PORT:-8081}:8081"
+    depends_on:
+      timescale: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8081/health').status==200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    # Runs as the host uid that owns the master key. A 0600 key cannot be read by
+    # an unrelated container uid, and loosening the key to 0640 would defeat the
+    # permission check the vault deliberately enforces. bootstrap.sh writes these.
+    user: "${DANOS_UID:-1000}:${DANOS_GID:-1000}"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    deploy:
+      resources:
+        limits: { memory: 256M }
+
+  ollama:
+    <<: *logging
+    profiles: [local-llm]
+    image: ollama/ollama:latest
+    # NOT restart:unless-stopped. This is on-demand by design:
+    #   docker compose --profile local-llm up -d ollama   # before a batch window
+    #   docker compose stop ollama                        # after, reclaiming ~3.5GB
+    restart: "no"
+    volumes:
+      - ollama:/root/.ollama
+    ports:
+      - "${DANOS_BIND:-127.0.0.1}:${DANOS_OLLAMA_PORT:-11434}:11434"
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits: { memory: 5G }
+
+volumes:
+  pgdata:
+  redisdata:
+  ollama:

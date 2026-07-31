@@ -1,0 +1,65 @@
+# ─────────────────────────────────────────────────────────────
+# SECRETS — nothing in this block may ever be committed.
+# The vault (services/config) is the ONLY ingress for credentials.
+# ─────────────────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+master.key
+secrets/
+runtime-env/
+vault-store/
+*.vault
+*.sealed
+
+# Broker / provider credential dumps
+mt5-credentials*
+*.mt5
+accounts.json
+credentials.json
+
+# ─────────────────────────────────────────────────────────────
+# Python
+# ─────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# ─────────────────────────────────────────────────────────────
+# Data / models / local state
+# ─────────────────────────────────────────────────────────────
+data/
+pgdata/
+redis-data/
+models/
+*.pt
+*.pth
+*.safetensors
+recordings/*.jsonl
+!recordings/.gitkeep
+
+# ─────────────────────────────────────────────────────────────
+# Frontend
+# ─────────────────────────────────────────────────────────────
+node_modules/
+.vite/
+*.tsbuildinfo
+
+# ─────────────────────────────────────────────────────────────
+# OS / editor
+# ─────────────────────────────────────────────────────────────
+.DS_Store
+.idea/
+*.swp

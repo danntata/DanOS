@@ -1,0 +1,55 @@
+[project]
+name = "danos"
+version = "0.1.0"
+description = "DanOS - a lightweight trading OS"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "danos-contracts",
+    "danos-config",
+]
+
+# Host Python may be newer, but PyTorch (forecast service) tracks 3.12.
+# uv will fetch 3.12 for the workspace venv regardless of what is installed.
+
+[tool.uv.workspace]
+members = [
+    "packages/contracts",
+    "services/config",
+]
+
+[tool.uv.sources]
+danos-contracts = { workspace = true }
+danos-config = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "httpx>=0.28",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "S", "A", "C4", "RET", "SIM"]
+ignore = [
+    "S101",  # assert is fine in tests
+]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S105", "S106"]  # hardcoded test fixtures
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["packages", "services", "tests"]
+filterwarnings = ["error"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true

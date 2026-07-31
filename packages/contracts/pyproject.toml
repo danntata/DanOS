@@ -1,0 +1,16 @@
+[project]
+name = "danos-contracts"
+version = "0.1.0"
+description = "DanOS shared contracts: event envelope, v1 event models, mandate schema, health states"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pydantic>=2.10",
+    "python-ulid>=3.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/danos_contracts"]

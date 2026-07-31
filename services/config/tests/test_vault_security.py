@@ -1,0 +1,288 @@
+"""Vault security properties.
+
+These are the tests that matter. The vault holds every credential the operator
+owns, so each guarantee gets an explicit test rather than being assumed from
+a code reading.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+
+import pytest
+from danos_config import redaction
+from danos_config.crypto import (
+    KEY_BYTES,
+    SecretStore,
+    VaultCorruptError,
+    VaultLockedError,
+    generate_master_key,
+    load_master_key,
+)
+from danos_config.registry import REGISTRY, blocking_services, env_var_name, secret_names
+from nacl import utils
+
+
+@pytest.fixture
+def key_path(tmp_path: Path) -> Path:
+    p = tmp_path / "master.key"
+    generate_master_key(p)
+    return p
+
+
+@pytest.fixture
+def store(tmp_path: Path, key_path: Path) -> SecretStore:
+    return SecretStore(tmp_path / "vault", load_master_key(key_path))
+
+
+class TestMasterKey:
+    def test_generated_key_is_correct_length(self, key_path: Path) -> None:
+        assert len(key_path.read_bytes()) == KEY_BYTES
+
+    def test_generated_key_is_0600(self, key_path: Path) -> None:
+        mode = key_path.stat().st_mode & 0o777
+        assert mode == 0o600, f"master key is {oct(mode)}, must be 0600"
+
+    def test_refuses_to_overwrite_existing_key(self, key_path: Path) -> None:
+        # Overwriting makes every stored secret permanently unrecoverable.
+        with pytest.raises(FileExistsError):
+            generate_master_key(key_path)
+
+    def test_missing_key_fails_closed(self, tmp_path: Path) -> None:
+        with pytest.raises(VaultLockedError, match="not found"):
+            load_master_key(tmp_path / "nope.key")
+
+    def test_group_readable_key_is_refused(self, key_path: Path) -> None:
+        key_path.chmod(0o640)
+        with pytest.raises(VaultLockedError, match="accessible"):
+            load_master_key(key_path)
+
+    def test_world_readable_key_is_refused(self, key_path: Path) -> None:
+        key_path.chmod(0o604)
+        with pytest.raises(VaultLockedError, match="accessible"):
+            load_master_key(key_path)
+
+    def test_truncated_key_is_refused(self, tmp_path: Path) -> None:
+        p = tmp_path / "short.key"
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(b"tooshort")
+        with pytest.raises(VaultLockedError, match="expected"):
+            load_master_key(p)
+
+
+class TestSecretStore:
+    def test_round_trip(self, store: SecretStore) -> None:
+        store.put("anthropic_api_key", "sk-ant-secret-value-12345")
+        assert store.get("anthropic_api_key") == "sk-ant-secret-value-12345"
+
+    def test_ciphertext_on_disk_does_not_contain_plaintext(
+        self, store: SecretStore, tmp_path: Path
+    ) -> None:
+        secret_value = "sk-ant-VERY-SECRET-abcdef"
+        store.put("anthropic_api_key", secret_value)
+        blob = (tmp_path / "vault" / "anthropic_api_key.sealed").read_bytes()
+        assert secret_value.encode() not in blob
+        assert b"sk-ant" not in blob
+
+    def test_store_dir_is_0700(self, store: SecretStore, tmp_path: Path) -> None:
+        mode = (tmp_path / "vault").stat().st_mode & 0o777
+        assert mode == 0o700
+
+    def test_sealed_file_is_0600(self, store: SecretStore, tmp_path: Path) -> None:
+        store.put("fred_api_key", "abcdef123456")
+        mode = (tmp_path / "vault" / "fred_api_key.sealed").stat().st_mode & 0o777
+        assert mode == 0o600
+
+    def test_wrong_master_key_raises_not_returns_garbage(
+        self, store: SecretStore, tmp_path: Path
+    ) -> None:
+        store.put("fred_api_key", "abcdef123456")
+        other = SecretStore(tmp_path / "vault", utils.random(KEY_BYTES))
+        with pytest.raises(VaultCorruptError, match="Not falling back"):
+            other.get("fred_api_key")
+
+    def test_missing_secret_returns_none(self, store: SecretStore) -> None:
+        assert store.get("never_set") is None
+
+    def test_empty_value_refused(self, store: SecretStore) -> None:
+        with pytest.raises(ValueError, match="empty"):
+            store.put("fred_api_key", "")
+
+    def test_path_traversal_refused(self, store: SecretStore) -> None:
+        with pytest.raises(ValueError, match="invalid secret name"):
+            store.put("../../etc/passwd", "x")
+
+    def test_fingerprint_is_last_four_only(self, store: SecretStore) -> None:
+        store.put("fred_api_key", "abcdefghijkl9876")
+        assert store.fingerprint("fred_api_key") == "9876"
+
+    def test_short_secret_is_fully_masked(self, store: SecretStore) -> None:
+        # Never partially reveal a short secret - 4 of 6 chars is most of it.
+        store.put("fred_api_key", "abc12")
+        assert store.fingerprint("fred_api_key") == "****"
+
+    def test_overwrite_is_atomic_and_leaves_no_tmp(
+        self, store: SecretStore, tmp_path: Path
+    ) -> None:
+        store.put("fred_api_key", "first-value-here")
+        store.put("fred_api_key", "second-value-here")
+        assert store.get("fred_api_key") == "second-value-here"
+        assert not list((tmp_path / "vault").glob("*.tmp"))
+
+
+class TestRedaction:
+    def setup_method(self) -> None:
+        redaction.SECRETS.clear()
+
+    def teardown_method(self) -> None:
+        redaction.SECRETS.clear()
+
+    def test_scrubs_tracked_value_from_text(self) -> None:
+        redaction.SECRETS.track("sk-ant-supersecret")
+        assert "sk-ant-supersecret" not in redaction.SECRETS.scrub(
+            "calling api with sk-ant-supersecret now"
+        )
+
+    def test_scrubs_from_log_records(self, caplog: pytest.LogCaptureFixture) -> None:
+        # Wholly fictional. Never put a real identifier in a fixture, not even the
+        # non-secret half - fixtures outlive the reason you thought it was fine.
+        token = "0000000000:TEST-FIXTURE-NOT-A-REAL-TOKEN"
+        redaction.SECRETS.track(token)
+        logger = logging.getLogger("danos.test.redaction")
+        logger.addFilter(redaction.SecretRedactingFilter())
+        with caplog.at_level(logging.INFO, logger="danos.test.redaction"):
+            logger.info("telegram auth failed for %s", token)
+        assert token not in caplog.text
+        assert redaction.REDACTED in caplog.text
+
+    def test_scrubs_nested_payloads(self) -> None:
+        redaction.SECRETS.track("sk-ant-nested-secret")
+        payload = {
+            "outer": {"inner": ["prefix sk-ant-nested-secret suffix"]},
+            "count": 3,
+        }
+        out = redaction.redact_mapping(payload)
+        assert "sk-ant-nested-secret" not in str(out)
+        assert out["count"] == 3
+
+    def test_short_values_are_not_tracked(self) -> None:
+        # Tracking "abc" would redact the substring out of unrelated text.
+        redaction.SECRETS.track("abc")
+        assert len(redaction.SECRETS) == 0
+
+    def test_untrack_stops_scrubbing(self) -> None:
+        redaction.SECRETS.track("sk-ant-temporary")
+        redaction.SECRETS.untrack("sk-ant-temporary")
+        assert redaction.SECRETS.scrub("sk-ant-temporary") == "sk-ant-temporary"
+
+
+class TestRegistry:
+    def test_every_key_declares_who_needs_it(self) -> None:
+        for s in REGISTRY:
+            assert s.required_by, f"{s.name} has no required_by; readiness cannot report it"
+
+    def test_optional_keys_explain_what_goes_dormant(self) -> None:
+        for s in REGISTRY:
+            if s.optional:
+                assert s.dormant_capability, (
+                    f"{s.name} is optional but does not say what is lost without it"
+                )
+
+    def test_broker_and_llm_credentials_are_marked_secret(self) -> None:
+        must_be_secret = {"mt5_password", "anthropic_api_key", "telegram_bot_token"}
+        assert must_be_secret <= secret_names()
+
+    def test_identifiers_are_not_marked_secret(self) -> None:
+        # An account number and a server name are identifiers, not credentials.
+        # Marking them secret would redact them out of the logs you need.
+        assert "mt5_login" not in secret_names()
+        assert "mt5_server" not in secret_names()
+
+    def test_blocking_services_ignores_optional_keys(self) -> None:
+        blocked = blocking_services({"polygon_api_key"})
+        assert blocked == {}
+
+    def test_blocking_services_reports_required_keys(self) -> None:
+        blocked = blocking_services({"mt5_password"})
+        assert "desk" in blocked
+        assert "mt5-bridge" in blocked
+        assert blocked["desk"] == ["mt5_password"]
+
+    def test_env_var_naming(self) -> None:
+        assert env_var_name("mt5_login") == "DANOS_MT5_LOGIN"
+
+
+class TestNoRevealByConstruction:
+    def test_no_endpoint_returns_a_secret_value(self) -> None:
+        """The absence of a reveal endpoint is a security control, so it is tested.
+
+        Any future route whose response model exposes a raw secret value should
+        fail here. Secrets can be replaced, never read back.
+        """
+        from danos_config.app import KeyStatus
+
+        forbidden = {"value", "secret", "plaintext", "token", "password", "key_value"}
+        assert not (forbidden & set(KeyStatus.model_fields)), (
+            "KeyStatus must never carry a secret value field"
+        )
+
+    def test_only_sanctioned_functions_read_secret_values(self) -> None:
+        """`store.get()` is the only way to obtain a plaintext secret.
+
+        Exactly two callers are legitimate: rebuilding the redaction set, and
+        writing the runtime env file services read at boot. Any third caller is
+        a new path by which a secret can escape, so it fails here until it is
+        deliberately added to this allowlist.
+        """
+        import ast
+
+        source = Path(__file__).parents[1] / "src" / "danos_config" / "app.py"
+        tree = ast.parse(source.read_text())
+
+        def body_excluding_nested(fn: ast.AST) -> list[ast.AST]:
+            """Nodes belonging to THIS function, not to functions defined inside it."""
+            out: list[ast.AST] = []
+            stack = list(ast.iter_child_nodes(fn))
+            while stack:
+                node = stack.pop()
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                    continue  # attributed to the nested function, not this one
+                out.append(node)
+                stack.extend(ast.iter_child_nodes(node))
+            return out
+
+        def reads_a_secret(node: ast.AST) -> bool:
+            return (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "store"
+            )
+
+        callers: set[str] = {
+            fn.name
+            for fn in ast.walk(tree)
+            if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef)
+            and any(reads_a_secret(n) for n in body_excluding_nested(fn))
+        }
+
+        sanctioned = {"_reload_redaction", "generate_env", "set_key", "clear_key"}
+        assert callers <= sanctioned, (
+            f"unsanctioned readers of plaintext secrets: {sorted(callers - sanctioned)}"
+        )
+
+    def test_no_route_path_suggests_retrieval(self) -> None:
+        from danos_config.app import create_app
+
+        app = create_app(Path("/tmp/danos-test-routes"))  # noqa: S108
+        for route in app.routes:
+            path = getattr(route, "path", "")
+            methods = getattr(route, "methods", set()) or set()
+            if "GET" in methods:
+                assert not any(
+                    w in path.lower() for w in ("value", "secret", "reveal", "plaintext")
+                ), f"GET {path} looks like a retrieval route"

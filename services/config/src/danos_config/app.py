@@ -1,0 +1,246 @@
+"""The vault HTTP API.
+
+    ┌─ SETTINGS ▸ KEYS ───────────────────────────────────────┐
+    │ IC Markets MT5 · password   ••••••••   ● VALID          │
+    │   required by: desk, mt5-bridge         [ Replace ]     │
+    └─────────────────────────────────────────────────────────┘
+
+DESIGN RULE, NON-NEGOTIABLE: there is NO endpoint that returns a stored secret.
+Not for admins, not for debugging, not behind a flag. A reveal button turns one
+compromised session into total credential loss. Secrets can be REPLACED, never
+read back. If you have lost a key, reissue it at the provider.
+
+Search this file for a GET that returns a value and you will not find one. That
+absence is a feature, and `test_no_endpoint_returns_a_secret_value` enforces it.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, HTTPException, status
+from pydantic import BaseModel, Field
+
+from danos_config import redaction
+from danos_config.crypto import SecretStore, VaultLockedError, load_master_key
+from danos_config.registry import (
+    REGISTRY,
+    KeyGroup,
+    blocking_services,
+    env_var_name,
+    secret_names,
+    spec,
+)
+from danos_config.validators import ValidationResult, validate_key
+
+log = logging.getLogger("danos.config")
+
+STORE_DIR = Path("/data/vault")
+RUNTIME_ENV = Path("/data/runtime/danos.env")
+
+
+class KeyStatus(BaseModel):
+    """What the UI gets. Note the absence of a `value` field."""
+
+    name: str
+    group: KeyGroup
+    label: str
+    is_set: bool
+    fingerprint: str | None = Field(default=None, description="Last 4 chars, display only")
+    status: str = Field(description="valid | invalid | untested | optional | not_set")
+    required_by: list[str]
+    optional: bool
+    dormant_capability: str | None = None
+    help_url: str | None = None
+    last_changed: datetime | None = None
+
+
+class SetKeyRequest(BaseModel):
+    value: str = Field(min_length=1)
+
+
+class Readiness(BaseModel):
+    ready: bool
+    missing_required: list[str]
+    blocked_services: dict[str, list[str]]
+    dormant_capabilities: list[str]
+
+
+class VaultState:
+    def __init__(self, store_dir: Path = STORE_DIR) -> None:
+        self.store = SecretStore(store_dir, load_master_key())
+        self.validation: dict[str, ValidationResult] = {}
+        self.changed_at: dict[str, datetime] = {}
+        self._reload_redaction()
+
+    def _reload_redaction(self) -> None:
+        """Re-track every stored secret so the log filter can scrub it."""
+        redaction.SECRETS.clear()
+        for name in secret_names():
+            if self.store.has(name):
+                redaction.SECRETS.track(self.store.get(name))
+
+
+_state: VaultState | None = None
+
+
+def get_state() -> VaultState:
+    if _state is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vault is locked. Master key missing or unreadable.",
+        )
+    return _state
+
+
+StateDep = Annotated[VaultState, Depends(get_state)]
+
+
+def create_app(store_dir: Path = STORE_DIR) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        global _state  # noqa: PLW0603
+        redaction.install(logging.getLogger())
+        try:
+            _state = VaultState(store_dir)
+        except VaultLockedError:
+            # FAIL CLOSED. The service starts so it can report WHY it is locked,
+            # but every endpoint returns 503 until the master key is present.
+            log.exception("vault locked at startup")
+            _state = None
+        yield
+        _state = None
+        redaction.SECRETS.clear()
+
+    app = FastAPI(title="DanOS config", version="0.1.0", lifespan=lifespan)
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        locked = _state is None
+        return {
+            "service": "config",
+            "state": "halted" if locked else "ok",
+            "vault_locked": locked,
+            "secrets_tracked_for_redaction": len(redaction.SECRETS),
+        }
+
+    @app.get("/keys", response_model=list[KeyStatus])
+    def list_keys(state: StateDep) -> list[KeyStatus]:
+        """List every key with its status. NEVER its value."""
+        out: list[KeyStatus] = []
+        for s in REGISTRY:
+            is_set = state.store.has(s.name)
+            result = state.validation.get(s.name)
+            if not is_set:
+                st = "optional" if s.optional else "not_set"
+            elif result is None:
+                st = "untested"
+            else:
+                st = "valid" if result.ok else "invalid"
+            out.append(
+                KeyStatus(
+                    name=s.name,
+                    group=s.group,
+                    label=s.label,
+                    is_set=is_set,
+                    fingerprint=state.store.fingerprint(s.name) if is_set else None,
+                    status=st,
+                    required_by=list(s.required_by),
+                    optional=s.optional,
+                    dormant_capability=s.dormant_capability if not is_set else None,
+                    help_url=s.help_url,
+                    last_changed=state.changed_at.get(s.name),
+                )
+            )
+        return out
+
+    @app.put("/keys/{name}", response_model=KeyStatus)
+    async def set_key(name: str, body: SetKeyRequest, state: StateDep) -> KeyStatus:
+        """Set or replace a key, then immediately prove it works."""
+        try:
+            s = spec(name)
+        except KeyError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"unknown key {name!r}") from exc
+
+        existed = state.store.has(name)
+        if existed and s.secret:
+            redaction.SECRETS.untrack(state.store.get(name))
+
+        state.store.put(name, body.value)
+        if s.secret:
+            redaction.SECRETS.track(body.value)
+        state.changed_at[name] = datetime.now(UTC)
+
+        result = await validate_key(s, body.value, state.store)
+        state.validation[name] = result
+
+        # Audit: name, group, action, validity. NEVER the value.
+        log.info(
+            "vault key %s: %s (valid=%s)",
+            name,
+            "replaced" if existed else "set",
+            result.ok,
+        )
+
+        return next(k for k in list_keys(state) if k.name == name)
+
+    @app.delete("/keys/{name}", status_code=status.HTTP_204_NO_CONTENT)
+    def clear_key(name: str, state: StateDep) -> None:
+        try:
+            s = spec(name)
+        except KeyError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"unknown key {name!r}") from exc
+        if s.secret:
+            redaction.SECRETS.untrack(state.store.get(name))
+        state.store.delete(name)
+        state.validation.pop(name, None)
+        state.changed_at.pop(name, None)
+        log.info("vault key %s: cleared", name)
+
+    @app.get("/readiness", response_model=Readiness)
+    def readiness(state: StateDep) -> Readiness:
+        """What is blocked right now, and what capability is merely dormant."""
+        missing = {s.name for s in REGISTRY if not state.store.has(s.name)}
+        missing_required = sorted(n for n in missing if not spec(n).optional)
+        dormant = [
+            s.dormant_capability
+            for s in REGISTRY
+            if s.name in missing and s.optional and s.dormant_capability
+        ]
+        return Readiness(
+            ready=not missing_required,
+            missing_required=missing_required,
+            blocked_services=blocking_services(missing),
+            dormant_capabilities=dormant,
+        )
+
+    @app.post("/env/generate")
+    def generate_env(state: StateDep, path: Path = RUNTIME_ENV) -> dict[str, Any]:
+        """Write the runtime env file services read at boot. chmod 600, gitignored."""
+        import os
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for s in REGISTRY:
+            value = state.store.get(s.name)
+            if value is not None:
+                lines.append(f"{env_var_name(s.name)}={value}")
+        body = "\n".join(lines) + "\n"
+
+        tmp = path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(body)
+        tmp.replace(path)
+
+        return {"written": str(path), "keys": len(lines), "mode": "0600"}
+
+    return app
+
+
+app = create_app()
