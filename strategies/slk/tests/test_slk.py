@@ -14,6 +14,7 @@ import pytest
 from danos_slk import (
     Bar,
     Direction,
+    KeyLevel,
     LevelKind,
     Polarity,
     Series,
@@ -216,8 +217,6 @@ class TestPolarityFlip:
         assert all(not x.flipped for x in levels if x.kind is LevelKind.A_SHAPE)
 
     def test_validity_counts_the_three_source_factors(self) -> None:
-        from danos_slk.levels import KeyLevel
-
         base = KeyLevel(
             kind=LevelKind.A_SHAPE, price=D("110"), ts=T0, index=1, polarity=Polarity.SELL
         )
@@ -340,9 +339,7 @@ class TestStructuralPoints:
 
 
 class TestInducement:
-    def _buy_level(self):
-        from danos_slk.levels import KeyLevel
-
+    def _buy_level(self) -> KeyLevel:
         return KeyLevel(
             kind=LevelKind.V_SHAPE, price=D("100"), ts=T0, index=0, polarity=Polarity.BUY
         )
@@ -412,7 +409,6 @@ class TestInducement:
 class TestTargetSelection:
     def test_inducement_present_uses_the_broken_level(self) -> None:
         from danos_slk.inducement import Inducement
-        from danos_slk.levels import KeyLevel
 
         level = KeyLevel(
             kind=LevelKind.V_SHAPE, price=D("100"), ts=T0, index=0, polarity=Polarity.BUY
@@ -423,8 +419,6 @@ class TestTargetSelection:
         assert target_selection(level, ind) == "broken_level"
 
     def test_inducement_absent_goes_to_the_extreme(self) -> None:
-        from danos_slk.levels import KeyLevel
-
         level = KeyLevel(
             kind=LevelKind.V_SHAPE, price=D("100"), ts=T0, index=0, polarity=Polarity.BUY
         )
@@ -432,7 +426,6 @@ class TestTargetSelection:
 
     def test_unswept_inducement_still_goes_to_the_extreme(self) -> None:
         from danos_slk.inducement import Inducement
-        from danos_slk.levels import KeyLevel
 
         level = KeyLevel(
             kind=LevelKind.V_SHAPE, price=D("100"), ts=T0, index=0, polarity=Polarity.BUY

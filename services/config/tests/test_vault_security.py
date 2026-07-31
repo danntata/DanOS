@@ -311,7 +311,7 @@ class TestNoRevealByConstruction:
         app = create_app(Path("/tmp/danos-test-routes"))  # noqa: S108
         for route in app.routes:
             path = getattr(route, "path", "")
-            methods = getattr(route, "methods", set()) or set()
+            methods: set[str] = getattr(route, "methods", set()) or set()
             if "GET" in methods:
                 assert not any(
                     w in path.lower() for w in ("value", "secret", "reveal", "plaintext")

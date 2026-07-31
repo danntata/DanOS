@@ -58,7 +58,7 @@ class TimescaleStore:
     async def healthy(self) -> bool:
         try:
             async with self.pool.acquire() as conn:
-                return await conn.fetchval("SELECT 1") == 1
+                return bool(await conn.fetchval("SELECT 1") == 1)
         except Exception:  # noqa: BLE001 - health checks never raise
             log.exception("store health check failed")
             return False
@@ -111,7 +111,7 @@ class TimescaleStore:
             )
         return snapshot_id
 
-    async def write_event(self, envelope: Envelope) -> None:
+    async def write_event(self, envelope: Envelope[Any]) -> None:
         """Append to the audit log.
 
         NEVER swallows. The events table is the product: replay, forensics and

@@ -64,15 +64,23 @@ class RedisBus:
             log.exception("bus health check failed")
             return False
 
-    async def publish(self, stream: str, envelope: Envelope) -> str:
+    async def publish(self, stream: str, envelope: Envelope[Any]) -> str:
         # approximate=True lets Redis trim on radix-node boundaries, which is
         # dramatically cheaper than exact trimming and bounds memory just as well.
-        return await self.client.xadd(
+        message_id = await self.client.xadd(
             stream,
             {"envelope": envelope.model_dump_json()},
             maxlen=self._maxlen,
             approximate=True,
         )
+        # xadd returns bytes OR str depending on decode_responses, which
+        # connect() sets to True. Flipping that one flag would turn every
+        # message id into bytes and break id comparison silently, so the
+        # dependency is checked here rather than assumed.
+        if not isinstance(message_id, str):
+            msg = f"expected a decoded message id, got {type(message_id).__name__}"
+            raise TypeError(msg)
+        return message_id
 
     async def group_lags(self, stream: str) -> dict[str, int]:
         """Per-group lag via XINFO GROUPS.
@@ -115,7 +123,7 @@ class AuditedBus:
     async def healthy(self) -> bool:
         return await self._bus.healthy() and await self._store.healthy()
 
-    async def publish(self, stream: str, envelope: Envelope) -> str:
+    async def publish(self, stream: str, envelope: Envelope[Any]) -> str:
         # If this raises, the caller does not publish. That is the point: an
         # event on the wire with no audit row is an unaccountable decision.
         await self._store.write_event(envelope)

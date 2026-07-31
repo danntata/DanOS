@@ -18,7 +18,7 @@ production run does.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from danos_contracts import Envelope
 
@@ -45,7 +45,9 @@ class SnapshotStore(Protocol):
 class SnapshotBus(Protocol):
     """The event spine. Carries pointers and scalars, never bulk payloads."""
 
-    async def publish(self, stream: str, envelope: Envelope) -> str: ...  # pragma: no cover
+    async def publish(  # pragma: no cover
+        self, stream: str, envelope: Envelope[Any]
+    ) -> str: ...
 
     async def group_lags(self, stream: str) -> dict[str, int]: ...  # pragma: no cover
 
@@ -92,7 +94,7 @@ class FakeBus:
     """In-memory bus. Lag is settable so backpressure can be driven from tests."""
 
     def __init__(self) -> None:
-        self.published: list[tuple[str, Envelope]] = []
+        self.published: list[tuple[str, Envelope[Any]]] = []
         self.lags: dict[str, dict[str, int]] = {}
         self.fail_with: Exception | None = None
         self.is_healthy = True
@@ -100,7 +102,7 @@ class FakeBus:
     async def healthy(self) -> bool:
         return self.is_healthy
 
-    async def publish(self, stream: str, envelope: Envelope) -> str:
+    async def publish(self, stream: str, envelope: Envelope[Any]) -> str:
         if self.fail_with is not None:
             raise self.fail_with
         self.published.append((stream, envelope))

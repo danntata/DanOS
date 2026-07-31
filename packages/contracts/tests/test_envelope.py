@@ -74,7 +74,7 @@ class TestEnvelope:
     def test_envelope_is_frozen(self) -> None:
         env = Envelope.wrap(_snapshot(), trace_id=new_trace(), producer="data@0.1.0")
         with pytest.raises(ValidationError):
-            env.trace_id = "tampered"  # type: ignore[misc]
+            env.trace_id = "tampered"
 
     def test_ids_are_unique_and_sortable(self) -> None:
         ids = [

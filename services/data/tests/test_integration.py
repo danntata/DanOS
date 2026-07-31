@@ -12,8 +12,10 @@ Run the stack first:  docker compose up -d
 from __future__ import annotations
 
 import os
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from danos_contracts import AssetClass, Envelope, HealthState, new_trace
@@ -38,7 +40,7 @@ def _redis_url() -> str:
 
 
 @pytest.fixture
-async def store():
+async def store() -> AsyncIterator[TimescaleStore]:
     s = TimescaleStore(_dsn())
     try:
         await s.connect()
@@ -49,7 +51,7 @@ async def store():
 
 
 @pytest.fixture
-async def bus():
+async def bus() -> AsyncIterator[RedisBus]:
     b = RedisBus(_redis_url(), maxlen=1000)
     try:
         await b.connect()
@@ -224,7 +226,7 @@ class TestAuditedBus:
         and cannot account for."""
 
         class BrokenStore(TimescaleStore):
-            async def write_event(self, envelope: Envelope) -> None:
+            async def write_event(self, envelope: Envelope[Any]) -> None:
                 msg = "audit log unavailable"
                 raise RuntimeError(msg)
 

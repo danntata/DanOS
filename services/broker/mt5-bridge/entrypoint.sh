@@ -19,11 +19,21 @@ TERMINAL="${WINEPREFIX}/drive_c/Program Files/MetaTrader 5/terminal64.exe"
 log() { printf '%s [entrypoint] %s\n' "$(date -u +%H:%M:%S)" "$1"; }
 
 start_xvfb() {
-  if ! pgrep -x Xvfb >/dev/null 2>&1; then
-    log "starting Xvfb on ${DISPLAY}"
-    Xvfb "${DISPLAY}" -screen 0 1280x900x24 -nolisten tcp &
-    sleep 2
+  if pgrep -x Xvfb >/dev/null 2>&1; then
+    log "Xvfb already running"
+    return
   fi
+  # A crashed run leaves a stale lock behind, and the next start dies with
+  # "Server is already active for display 99" - which then looks like an X
+  # problem rather than the restart loop it actually is.
+  rm -f "/tmp/.X${DISPLAY#:}-lock" "/tmp/.X11-unix/X${DISPLAY#:}" 2>/dev/null || true
+  log "starting Xvfb on ${DISPLAY}"
+  Xvfb "${DISPLAY}" -screen 0 1280x900x24 -nolisten tcp &
+  for _ in $(seq 1 20); do
+    xdpyinfo -display "${DISPLAY}" >/dev/null 2>&1 && { log "Xvfb ready"; return; }
+    sleep 1
+  done
+  log "FAILED: Xvfb did not come up on ${DISPLAY}"; exit 1
 }
 
 start_vnc() {
@@ -35,11 +45,20 @@ start_vnc() {
 }
 
 bootstrap_wine() {
-  if [[ ! -d "${WINEPREFIX}/drive_c" ]]; then
-    log "initialising wine prefix (first run, takes a few minutes)"
-    winecfg /v win10 >/dev/null 2>&1 || true
-    sleep 5
+  if [[ -f "${WINEPREFIX}/.danos-prefix-ready" ]]; then
+    log "wine prefix already initialised"
+    return
   fi
+  log "initialising wine prefix (first run, several minutes - do not interrupt)"
+  # wineboot --init does the real work; winecfg returns long before the prefix
+  # is usable, which is what made the Python installer fail 6 seconds later.
+  wineboot --init >/dev/null 2>&1 || true
+  # wineserver -w BLOCKS until the prefix is fully built. This is the wait that
+  # was missing.
+  wineserver -w || true
+  [[ -d "${WINEPREFIX}/drive_c/windows" ]] || { log "FAILED: wine prefix not built"; exit 1; }
+  touch "${WINEPREFIX}/.danos-prefix-ready"
+  log "wine prefix ready"
 }
 
 install_python() {
@@ -50,8 +69,18 @@ install_python() {
   log "installing Python for Windows into the wine prefix"
   wine "${PY_INSTALLER}" /quiet InstallAllUsers=1 TargetDir='C:\Python311' \
       PrependPath=1 Include_test=0 >/dev/null 2>&1 || true
-  sleep 10
-  [[ -f "${WIN_PY}" ]] || { log "FAILED: windows python did not install"; exit 1; }
+  wineserver -w || true
+  # Under emulation the installer can take minutes, not seconds.
+  for _ in $(seq 1 60); do
+    [[ -f "${WIN_PY}" ]] && break
+    sleep 5
+  done
+  [[ -f "${WIN_PY}" ]] || {
+    log "FAILED: windows python did not install after 5 minutes"
+    log "  on Apple Silicon this stack runs under emulation and may simply not work;"
+    log "  the supported target for the bridge is an x86_64 host"
+    exit 1
+  }
 
   log "installing MetaTrader5 + rpyc (WINDOWS wheels, inside the prefix)"
   wine "${WIN_PY}" -m pip install --no-warn-script-location --quiet \

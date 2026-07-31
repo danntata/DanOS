@@ -10,6 +10,7 @@ dependencies = [
     "danos-forecast",
     "danos-broker",
     "danos-desk",
+    "danos-decision",
 ]
 
 # Host Python may be newer, but PyTorch (forecast service) tracks 3.12.
@@ -23,6 +24,7 @@ members = [
     "services/forecast",
     "services/broker",
     "services/desk",
+    "services/decision",
     "strategies/slk",
 ]
 
@@ -33,6 +35,7 @@ danos-data = { workspace = true }
 danos-forecast = { workspace = true }
 danos-broker = { workspace = true }
 danos-desk = { workspace = true }
+danos-decision = { workspace = true }
 danos-slk = { workspace = true }
 
 [dependency-groups]
@@ -76,3 +79,11 @@ filterwarnings = ["error"]
 python_version = "3.12"
 strict = true
 warn_unreachable = true
+# The bridge server runs under WINDOWS Python inside Wine. Its imports
+# (MetaTrader5, rpyc) do not and cannot resolve on the host doing the checking,
+# so type-checking it here only ever produces noise about missing modules.
+exclude = "services/broker/mt5-bridge/"
+
+[[tool.mypy.overrides]]
+module = ["asyncpg.*"]
+ignore_missing_imports = true

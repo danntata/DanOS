@@ -147,6 +147,12 @@ services:
   mt5-bridge:
     <<: *logging
     profiles: [mt5]
+    # MUST be amd64. MetaTrader and Python-for-Windows are x86_64 PE binaries,
+    # and Wine on arm64 cannot run them - it targets ARM Windows, which MT5 does
+    # not ship. On the x86 VPS this is native. On an Apple Silicon Mac it runs
+    # under Docker's emulation: fine for a smoke test, NOT representative enough
+    # to run the 10-day proving clock against.
+    platform: linux/amd64
     build:
       context: .
       dockerfile: services/broker/mt5-bridge/Dockerfile

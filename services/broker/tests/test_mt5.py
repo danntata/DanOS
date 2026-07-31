@@ -125,7 +125,7 @@ class TestCredentials:
             {"login": "l", "password": "p", "server": ""},
         ):
             with pytest.raises(ValueError, match="login, password AND server"):
-                Mt5Credentials(**bad)  # type: ignore[arg-type]
+                Mt5Credentials(**bad)
 
     def test_satisfies_the_broker_protocol(self) -> None:
         b, _ = bridge()

@@ -16,7 +16,8 @@
 # because the FIRST login must be done by a human: MT5 shows a dialog, and
 # AutoTrading has to be enabled by hand once.
 
-FROM debian:bookworm-slim
+# x86_64 ONLY. Wine on arm64 targets ARM Windows binaries; MT5 ships x86_64.
+FROM --platform=linux/amd64 debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
     WINEPREFIX=/wine \

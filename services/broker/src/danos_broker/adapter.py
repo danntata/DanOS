@@ -75,8 +75,12 @@ class AccountInfo:
     margin_free: Decimal
 
     def __post_init__(self) -> None:
+        # mypy calls this branch unreachable because the annotation says `str`.
+        # The annotation is exactly what cannot be trusted: this object is built
+        # from an RPyC payload, where MetaTrader supplies an int and nothing
+        # checks it. The guard defends against the type system being wrong.
         if not isinstance(self.login, str):
-            object.__setattr__(self, "login", str(self.login))
+            object.__setattr__(self, "login", str(self.login))  # type: ignore[unreachable]
 
 
 @dataclass(frozen=True, slots=True)

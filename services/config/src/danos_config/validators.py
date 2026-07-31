@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import assert_never
 
 import httpx
 
@@ -67,8 +68,13 @@ async def validate_key(spec: KeySpec, value: str, store: SecretStore) -> Validat
                 return await _llm_provider(value, store)
             case ValidatorKind.MT5_LOGIN:
                 return _mt5(store)
-            case _:
-                return ValidationResult.untested()
+            case unreachable:
+                # NO `case _: return untested()` here. A wildcard would make this
+                # match exhaustive to mypy forever, so a newly added
+                # ValidatorKind would silently fall through and report every key
+                # of that kind as unverified. assert_never makes the omission a
+                # type error at CI instead.
+                assert_never(unreachable)
     except httpx.TimeoutException:
         return ValidationResult.failed("provider timed out after 10s")
     except httpx.HTTPError as exc:

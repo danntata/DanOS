@@ -352,7 +352,7 @@ class DeskService:
     async def _publish(self, stream: str, payload: object, trace: str) -> None:
         await self._bus.publish(
             stream,
-            Envelope.wrap(payload, trace_id=trace, producer=PRODUCER),  # type: ignore[arg-type]
+            Envelope.wrap(payload, trace_id=trace, producer=PRODUCER),
         )
 
     # ── kill switch ─────────────────────────────────────────────────────────

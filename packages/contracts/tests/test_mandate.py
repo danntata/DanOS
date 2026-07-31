@@ -185,9 +185,9 @@ class TestStructuralGuarantee:
     def test_mandate_is_immutable(self) -> None:
         m = _mandate()
         with pytest.raises(ValueError, match="frozen"):
-            m.max_risk_pct_per_trade = 99.0  # type: ignore[misc]
+            m.max_risk_pct_per_trade = 99.0
 
     def test_desk_state_is_immutable(self) -> None:
         s = _state()
         with pytest.raises(ValueError, match="frozen"):
-            s.kill_switch_active = False  # type: ignore[misc]
+            s.kill_switch_active = False

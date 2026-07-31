@@ -140,7 +140,7 @@ def _row_to_candle(row: dict[str, object]) -> Candle:
         msg = f"row has no timestamp: {sorted(row)}"
         raise ProviderError(msg)
 
-    ts = datetime.fromisoformat(str(raw_ts)) if isinstance(raw_ts, str) else raw_ts  # type: ignore[assignment]
+    ts = datetime.fromisoformat(str(raw_ts)) if isinstance(raw_ts, str) else raw_ts
     return Candle(
         ts=ts,  # type: ignore[arg-type]
         open=dec("open"),
