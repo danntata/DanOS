@@ -6,6 +6,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "danos-contracts",
     "danos-config",
+    "danos-data",
 ]
 
 # Host Python may be newer, but PyTorch (forecast service) tracks 3.12.
@@ -15,12 +16,14 @@ dependencies = [
 members = [
     "packages/contracts",
     "services/config",
+    "services/data",
     "strategies/slk",
 ]
 
 [tool.uv.sources]
 danos-contracts = { workspace = true }
 danos-config = { workspace = true }
+danos-data = { workspace = true }
 danos-slk = { workspace = true }
 
 [dependency-groups]
