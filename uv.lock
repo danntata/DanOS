@@ -150,11 +150,11 @@ source = { virtual = "." }
 dependencies = [
     { name = "danos-config" },
     { name = "danos-contracts" },
-    { name = "danos-slk" },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "danos-slk" },
     { name = "httpx" },
     { name = "mypy" },
     { name = "pytest" },
@@ -167,11 +167,11 @@ dev = [
 requires-dist = [
     { name = "danos-config", editable = "services/config" },
     { name = "danos-contracts", editable = "packages/contracts" },
-    { name = "danos-slk", editable = "packages/slk" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "danos-slk", editable = "strategies/slk" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "mypy", specifier = ">=1.13" },
     { name = "pytest", specifier = ">=8.3" },
@@ -221,7 +221,7 @@ requires-dist = [
 [[package]]
 name = "danos-slk"
 version = "0.1.0"
-source = { editable = "packages/slk" }
+source = { editable = "strategies/slk" }
 dependencies = [
     { name = "danos-contracts" },
 ]

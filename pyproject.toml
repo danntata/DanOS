@@ -6,7 +6,6 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "danos-contracts",
     "danos-config",
-    "danos-slk",
 ]
 
 # Host Python may be newer, but PyTorch (forecast service) tracks 3.12.
@@ -16,7 +15,7 @@ dependencies = [
 members = [
     "packages/contracts",
     "services/config",
-    "packages/slk",
+    "strategies/slk",
 ]
 
 [tool.uv.sources]
@@ -26,6 +25,8 @@ danos-slk = { workspace = true }
 
 [dependency-groups]
 dev = [
+    # Sample strategy: installed for tests, NOT a runtime dependency of DanOS.
+    "danos-slk",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
     "pytest-cov>=6.0",
@@ -53,7 +54,7 @@ ignore = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-testpaths = ["packages", "services", "tests"]
+testpaths = ["packages", "services", "strategies", "tests"]
 filterwarnings = ["error"]
 
 [tool.mypy]
