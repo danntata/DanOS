@@ -39,16 +39,22 @@ build/
 
 # ─────────────────────────────────────────────────────────────
 # Data / models / local state
+#
+# LEADING SLASH IS LOAD-BEARING. A bare `data/` matches at ANY depth, which
+# silently swallowed the entire services/data/ source tree - the files existed
+# on disk, tests passed, and git simply never saw them. Anchor every runtime
+# directory to the repo root so it cannot shadow a source directory that
+# happens to share the name.
 # ─────────────────────────────────────────────────────────────
-data/
-pgdata/
-redis-data/
-models/
+/data/
+/pgdata/
+/redis-data/
+/models/
+/recordings/*.jsonl
+!/recordings/.gitkeep
 *.pt
 *.pth
 *.safetensors
-recordings/*.jsonl
-!recordings/.gitkeep
 
 # ─────────────────────────────────────────────────────────────
 # Frontend
