@@ -144,7 +144,32 @@ services:
       resources:
         limits: { memory: 5G }
 
+  mt5-bridge:
+    <<: *logging
+    profiles: [mt5]
+    build:
+      context: .
+      dockerfile: services/broker/mt5-bridge/Dockerfile
+    # ONE CONTAINER, ONE ACCOUNT. mt5.login() mutates the terminal's active
+    # account globally, so a shared terminal can fill an order on the wrong
+    # account. A second account means a second container, never a second login.
+    restart: unless-stopped
+    environment:
+      DANOS_MT5_LOGIN: ${DANOS_MT5_LOGIN:-}
+      DANOS_MT5_SERVER: ${DANOS_MT5_SERVER:-}
+    volumes:
+      - mt5wine:/wine
+    ports:
+      # noVNC ONLY, for the one-time manual login and enabling AutoTrading.
+      # RPyC 18812 is deliberately NOT published: allow_all_attrs makes it
+      # effectively remote code execution, so it stays on the compose network.
+      - "${DANOS_BIND:-127.0.0.1}:${DANOS_MT5_VNC_PORT:-6080}:6080"
+    deploy:
+      resources:
+        limits: { memory: 1500M }
+
 volumes:
   pgdata:
   redisdata:
   ollama:
+  mt5wine:
