@@ -5,6 +5,7 @@ requires-python = "==3.12.*"
 [manifest]
 members = [
     "danos",
+    "danos-broker",
     "danos-config",
     "danos-contracts",
     "danos-data",
@@ -166,6 +167,7 @@ name = "danos"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "danos-broker" },
     { name = "danos-config" },
     { name = "danos-contracts" },
     { name = "danos-data" },
@@ -185,6 +187,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "danos-broker", editable = "services/broker" },
     { name = "danos-config", editable = "services/config" },
     { name = "danos-contracts", editable = "packages/contracts" },
     { name = "danos-data", editable = "services/data" },
@@ -200,6 +203,21 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-cov", specifier = ">=6.0" },
     { name = "ruff", specifier = ">=0.8" },
+]
+
+[[package]]
+name = "danos-broker"
+version = "0.1.0"
+source = { editable = "services/broker" }
+dependencies = [
+    { name = "danos-contracts" },
+    { name = "danos-data" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "danos-contracts", editable = "packages/contracts" },
+    { name = "danos-data", editable = "services/data" },
 ]
 
 [[package]]

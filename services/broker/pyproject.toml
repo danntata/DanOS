@@ -1,0 +1,16 @@
+[project]
+name = "danos-broker"
+version = "0.1.0"
+description = "DanOS broker adapters: one Protocol, MT5 / IBKR / replay behind it"
+requires-python = ">=3.12,<3.13"
+dependencies = ["danos-contracts", "danos-data"]
+
+# rpyc is installed only in the MT5 bridge CONTAINER. The Protocol, the account
+# guard and the replay harness must stay importable on a box with no Wine.
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/danos_broker"]
