@@ -55,6 +55,8 @@ async def validate_key(spec: KeySpec, value: str, store: SecretStore) -> Validat
                 return await _telegram(value)
             case ValidatorKind.OLLAMA:
                 return await _ollama(value)
+            case ValidatorKind.LLM_PROVIDER:
+                return await _llm_provider(value, store)
             case ValidatorKind.MT5_LOGIN:
                 return _mt5(store)
             case _:
@@ -123,6 +125,79 @@ async def _ollama(endpoint: str) -> ValidationResult:
     if not models:
         return ValidationResult.failed("ollama is reachable but has no models pulled")
     return ValidationResult.passed(f"{len(models)} model(s): {', '.join(models[:3])}")
+
+
+# Every one of these except Anthropic and Google speaks the OpenAI wire format,
+# so one validator covers the lot. Listing base URLs here rather than making the
+# operator supply one is the difference between a dropdown and a support ticket.
+LLM_ENDPOINTS: dict[str, str] = {
+    "openai": "https://api.openai.com/v1/models",
+    "deepseek": "https://api.deepseek.com/v1/models",
+    "groq": "https://api.groq.com/openai/v1/models",
+    "openrouter": "https://openrouter.ai/api/v1/models",
+    "together": "https://api.together.xyz/v1/models",
+    "mistral": "https://api.mistral.ai/v1/models",
+    "xai": "https://api.x.ai/v1/models",
+}
+
+
+async def _llm_provider(api_key: str, store: SecretStore) -> ValidationResult:
+    """Validate the API key against whichever provider is selected.
+
+    Reads `llm_provider` from the store rather than guessing from the key's
+    shape. Key prefixes are a vendor convention, not a contract, and guessing
+    wrong produces a confidently wrong 'invalid'.
+    """
+    provider = (store.get("llm_provider") or "").strip().lower()
+    if not provider:
+        return ValidationResult.failed("set llm_provider first, then re-save this key")
+
+    if provider == "ollama":
+        return ValidationResult.untested("ollama needs no api key; set ollama_endpoint")
+
+    if provider == "anthropic":
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            resp = await client.get(
+                "https://api.anthropic.com/v1/models",
+                headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+            )
+        if resp.status_code == httpx.codes.OK:
+            return ValidationResult.passed("anthropic accepted the key")
+        return ValidationResult.failed(f"anthropic returned {resp.status_code}")
+
+    if provider == "google":
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            resp = await client.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params={"key": api_key},
+            )
+        if resp.status_code == httpx.codes.OK:
+            return ValidationResult.passed("google accepted the key")
+        return ValidationResult.failed(f"google returned {resp.status_code}")
+
+    if provider == "openai_compatible":
+        base = (store.get("llm_base_url") or "").strip().rstrip("/")
+        if not base:
+            return ValidationResult.failed("openai_compatible needs llm_base_url set")
+        url = f"{base}/models"
+    else:
+        url = LLM_ENDPOINTS.get(provider, "")
+        if not url:
+            known = ", ".join([*sorted(LLM_ENDPOINTS), "anthropic", "google", "ollama"])
+            return ValidationResult.failed(f"unknown provider {provider!r}; known: {known}")
+
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}"})
+
+    if resp.status_code == httpx.codes.OK:
+        try:
+            count = len(resp.json().get("data", []))
+        except (ValueError, AttributeError):
+            count = 0
+        return ValidationResult.passed(f"{provider} accepted the key ({count} models)")
+    if resp.status_code in (httpx.codes.UNAUTHORIZED, httpx.codes.FORBIDDEN):
+        return ValidationResult.failed(f"{provider} rejected the key ({resp.status_code})")
+    return ValidationResult.failed(f"{provider} returned {resp.status_code}")
 
 
 def _mt5(store: SecretStore) -> ValidationResult:

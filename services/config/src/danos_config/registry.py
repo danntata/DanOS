@@ -26,6 +26,7 @@ class ValidatorKind(StrEnum):
     HTTP_QUERY_KEY = "http_query_key"
     TELEGRAM = "telegram"
     OLLAMA = "ollama"
+    LLM_PROVIDER = "llm_provider"
     MT5_LOGIN = "mt5_login"
 
 
@@ -72,14 +73,68 @@ REGISTRY: tuple[KeySpec, ...] = (
         validator=ValidatorKind.MT5_LOGIN,
     ),
     # ── LLM ──────────────────────────────────────────────────────────────────
+    #
+    # PROVIDER-AGNOSTIC BY DESIGN. TradingAgents speaks OpenAI, Anthropic, Google,
+    # xAI, DeepSeek, Qwen, GLM, MiniMax, OpenRouter and any OpenAI-compatible
+    # endpoint, so hardcoding one vendor would be a self-inflicted constraint.
+    #
+    # All of these are OPTIONAL. The council is M3; data, forecast, the MT5 bridge
+    # and the replay harness need no tokens at all. Without an LLM key the system
+    # runs Kronos-only, and the mandate's accept_kronos_only (default False) then
+    # independently refuses to trade on a forecast with no narrative check. Two
+    # gates, neither of which is "we forgot".
+    #
+    # NOTE on subscriptions: a ChatGPT Plus/Pro or Claude subscription does NOT
+    # grant API access. Subscription OAuth is scoped to interactive developer
+    # tools (Codex CLI, Claude Code). A headless service billing per token needs
+    # an API key. Anything claiming otherwise is driving a browser session.
     KeySpec(
-        name="anthropic_api_key",
+        name="llm_provider",
         group=KeyGroup.LLM,
-        label="Anthropic API key",
+        label="LLM provider",
         required_by=("decision",),
-        validator=ValidatorKind.HTTP_BEARER,
-        validate_url="https://api.anthropic.com/v1/models",
-        help_url="https://console.anthropic.com/settings/keys",
+        secret=False,
+        optional=True,
+        dormant_capability=(
+            "Which vendor the council uses. One of: anthropic, openai, deepseek, "
+            "groq, openrouter, google, ollama, openai_compatible. Unset means "
+            "Kronos-only: no debates run and no tokens are spent."
+        ),
+    ),
+    KeySpec(
+        name="llm_api_key",
+        group=KeyGroup.LLM,
+        label="LLM API key (for the selected provider)",
+        required_by=("decision",),
+        optional=True,
+        validator=ValidatorKind.LLM_PROVIDER,
+        dormant_capability=(
+            "The debate council. Without it Kronos still ranks every symbol, but "
+            "no narrative check runs, so the divergence rule has only one "
+            "epistemology to compare and the mandate refuses the trade."
+        ),
+        help_url="https://openrouter.ai/keys",
+    ),
+    KeySpec(
+        name="llm_model",
+        group=KeyGroup.LLM,
+        label="Model id",
+        required_by=("decision",),
+        secret=False,
+        optional=True,
+        dormant_capability="Model id for the chosen provider, e.g. deepseek-chat.",
+    ),
+    KeySpec(
+        name="llm_base_url",
+        group=KeyGroup.LLM,
+        label="Custom base URL (openai_compatible only)",
+        required_by=("decision",),
+        secret=False,
+        optional=True,
+        dormant_capability=(
+            "Only needed for self-hosted or unusual endpoints (vLLM, LM Studio, "
+            "llama.cpp). Known providers resolve their own URL."
+        ),
     ),
     KeySpec(
         name="ollama_endpoint",
@@ -165,3 +220,19 @@ def blocking_services(missing: set[str]) -> dict[str, list[str]]:
 def env_var_name(key_name: str) -> str:
     """mt5_login -> DANOS_MT5_LOGIN"""
     return f"DANOS_{key_name.upper()}"
+
+
+def registry_fingerprint() -> str:
+    """Short hash of the key catalogue, exposed on /health.
+
+    Exists because a `docker compose build` can fail while `up -d` happily
+    starts the previous image, giving a green deploy that serves stale code.
+    Comparing this against the source on disk makes that visible in one line
+    instead of after an hour of confusion.
+    """
+    import hashlib
+
+    material = "|".join(
+        f"{k.name}:{k.group.value}:{k.optional}:{k.secret}:{k.validator.value}" for k in REGISTRY
+    )
+    return hashlib.sha256(material.encode()).hexdigest()[:12]

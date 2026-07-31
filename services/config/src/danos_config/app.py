@@ -33,6 +33,7 @@ from danos_config.registry import (
     KeyGroup,
     blocking_services,
     env_var_name,
+    registry_fingerprint,
     secret_names,
     spec,
 )
@@ -127,6 +128,11 @@ def create_app(store_dir: Path = STORE_DIR) -> FastAPI:
             "state": "halted" if locked else "ok",
             "vault_locked": locked,
             "secrets_tracked_for_redaction": len(redaction.SECRETS),
+            # Fingerprint of the key catalogue this PROCESS is running.
+            # healthcheck.sh compares it against the source on disk, so a
+            # container serving stale code after a failed rebuild is visible
+            # rather than silently answering with last week's registry.
+            "registry_fingerprint": registry_fingerprint(),
         }
 
     @app.get("/keys", response_model=list[KeyStatus])

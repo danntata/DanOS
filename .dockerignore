@@ -1,0 +1,33 @@
+# Keep the build context small AND keep secrets out of it.
+#
+# Anything listed here cannot end up in an image layer even by accident. That
+# matters more than build speed: a COPY . . with secrets in the context bakes
+# them into a layer that survives even if a later step deletes the file.
+
+.git/
+.github/
+.venv/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets and runtime state. NEVER in a build context.
+.env
+.env.*
+!.env.example
+secrets/
+data/
+pgdata/
+redis-data/
+*.key
+*.sealed
+
+# Artifacts and docs the services do not need
+node_modules/
+dist/
+build/
+htmlcov/
+*.md
+docs/

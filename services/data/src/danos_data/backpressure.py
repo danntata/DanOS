@@ -79,9 +79,7 @@ class BackpressurePolicy:
         else:
             decision = Decision.PUBLISH
 
-        return LagReport(
-            stream=stream, max_lag=max_lag, worst_group=worst_group, decision=decision
-        )
+        return LagReport(stream=stream, max_lag=max_lag, worst_group=worst_group, decision=decision)
 
 
 async def read_group_lags(redis_client: object, stream: str) -> dict[str, int]:

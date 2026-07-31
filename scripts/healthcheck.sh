@@ -108,6 +108,22 @@ if health_json=$(curl -fsS --max-time 5 "$CONFIG_URL/health" 2>/dev/null); then
     ok "redaction tracking ${tracked:-0} secret(s)"
   fi
 
+  # Staleness: a `docker compose build` can FAIL while `up -d` happily starts
+  # the previous image, giving a green deploy that serves last week's code.
+  # Comparing the running registry fingerprint against the source catches it.
+  running_fp=$(echo "$health_json" | sed -n 's/.*"registry_fingerprint":"\([^"]*\)".*/\1/p')
+  source_fp=$(uv run --quiet python -c \
+    'from danos_config.registry import registry_fingerprint; print(registry_fingerprint())' \
+    2>/dev/null || echo "")
+  if [[ -n "$running_fp" && -n "$source_fp" ]]; then
+    if [[ "$running_fp" == "$source_fp" ]]; then
+      ok "container matches source (registry $running_fp)"
+    else
+      bad "container is running STALE code (running $running_fp, source $source_fp)" \
+          "docker compose build config && docker compose up -d --force-recreate config"
+    fi
+  fi
+
   if ready_json=$(curl -fsS --max-time 5 "$CONFIG_URL/readiness" 2>/dev/null); then
     if echo "$ready_json" | grep -q '"ready":true'; then
       ok "all required keys present"

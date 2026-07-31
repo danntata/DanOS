@@ -44,9 +44,7 @@ def build(
     specs = universe or [SymbolSpec(symbol="XAUUSD", timeframe="5m", venue="ICMarketsSC-Demo")]
     for s in specs:
         provider.load(s.symbol, s.timeframe, candles())
-    svc = DataService(
-        provider=provider, store=store, bus=bus, universe=specs, policy=policy
-    )
+    svc = DataService(provider=provider, store=store, bus=bus, universe=specs, policy=policy)
     return svc, provider, store, bus
 
 

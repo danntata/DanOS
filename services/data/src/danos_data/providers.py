@@ -185,11 +185,32 @@ class FakeProvider:
 # walks straight into the pipeline. A denylist of crypto tickers would need
 # updating forever and would still miss the next one. This set is closed and
 # stable: anything not in it is not a currency pair, whatever it looks like.
-FIAT_CURRENCIES: frozenset[str] = frozenset({
-    "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD",
-    "SEK", "NOK", "DKK", "SGD", "HKD", "MXN", "ZAR", "TRY",
-    "PLN", "CZK", "HUF", "CNH", "ILS", "THB",
-})
+FIAT_CURRENCIES: frozenset[str] = frozenset(
+    {
+        "USD",
+        "EUR",
+        "GBP",
+        "JPY",
+        "CHF",
+        "AUD",
+        "NZD",
+        "CAD",
+        "SEK",
+        "NOK",
+        "DKK",
+        "SGD",
+        "HKD",
+        "MXN",
+        "ZAR",
+        "TRY",
+        "PLN",
+        "CZK",
+        "HUF",
+        "CNH",
+        "ILS",
+        "THB",
+    }
+)
 
 METAL_PREFIXES = ("XAU", "XAG", "XPT", "XPD")
 INDEX_PREFIXES = ("US30", "US500", "NAS", "SPX", "GER", "UK100", "JP225", "AUS200", "HK50")

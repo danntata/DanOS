@@ -14,11 +14,19 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_LINK_MODE=copy
 
 WORKDIR /build
-COPY pyproject.toml ./
-COPY packages/contracts ./packages/contracts
-COPY services/config ./services/config
 
-RUN uv sync --no-dev --no-editable
+# Copy the WHOLE workspace, not a hand-picked subset.
+#
+# uv resolves every member listed in [tool.uv.workspace], so copying only
+# packages/contracts and services/config made `uv sync` fail the moment a new
+# member was added - and the failure was invisible because the previous image
+# was still there to start. .dockerignore keeps this context small and keeps
+# secrets out of it entirely.
+COPY . .
+
+# --package installs ONLY this service and its dependencies. The config
+# container has no business containing the data service or a strategy.
+RUN uv sync --package danos-config --no-dev --no-editable
 
 # ─────────────────────────────────────────────────────────────────────────────
 FROM python:3.12-slim
@@ -28,9 +36,8 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-# /data is bind/volume mounted by compose; compose also sets `user:` to the host
-# uid that owns the master key, since a 0600 key cannot be read by an unrelated
-# container uid.
+# /data is bind-mounted by compose; compose also sets `user:` to the host uid
+# that owns the master key, since a 0600 key cannot be read by an unrelated uid.
 RUN mkdir -p /data/vault /data/runtime && chmod 777 /data/vault /data/runtime
 
 EXPOSE 8081

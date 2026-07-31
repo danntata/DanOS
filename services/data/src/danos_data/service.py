@@ -144,9 +144,7 @@ class DataService:
             return
 
         try:
-            candles = await self._provider.fetch_bars(
-                spec.symbol, spec.timeframe, spec.bar_count
-            )
+            candles = await self._provider.fetch_bars(spec.symbol, spec.timeframe, spec.bar_count)
         except ProviderError as exc:
             await self._handle_stale(spec, trace_id, str(exc), result)
             return

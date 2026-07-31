@@ -192,8 +192,32 @@ class TestRegistry:
                 )
 
     def test_broker_and_llm_credentials_are_marked_secret(self) -> None:
-        must_be_secret = {"mt5_password", "anthropic_api_key", "telegram_bot_token"}
+        must_be_secret = {"mt5_password", "llm_api_key", "telegram_bot_token"}
         assert must_be_secret <= secret_names()
+
+    def test_llm_selection_fields_are_not_secret(self) -> None:
+        """Provider name, model id and base URL are configuration, not credentials.
+
+        Marking them secret would redact them out of exactly the logs you need
+        when a debate fails and you are trying to work out which model ran.
+        """
+        assert not {"llm_provider", "llm_model", "llm_base_url"} & secret_names()
+
+    def test_the_council_is_entirely_optional(self) -> None:
+        """M1 and M2 need no tokens. Data, forecast, MT5 bridge and replay all
+        run with zero LLM configuration, and the system degrades to Kronos-only
+        rather than refusing to start."""
+        from danos_config.registry import BY_NAME
+
+        llm_keys = [k for k in BY_NAME.values() if k.group.value == "llm"]
+        assert llm_keys
+        assert all(k.optional for k in llm_keys), (
+            "an unset LLM key must be a dormant capability, not a blocker"
+        )
+
+    def test_no_llm_key_blocks_no_service(self) -> None:
+        missing = {"llm_provider", "llm_api_key", "llm_model", "llm_base_url"}
+        assert blocking_services(missing) == {}
 
     def test_identifiers_are_not_marked_secret(self) -> None:
         # An account number and a server name are identifiers, not credentials.
