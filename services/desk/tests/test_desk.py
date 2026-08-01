@@ -33,6 +33,7 @@ from danos_desk import (
     evaluate,
     reconcile,
 )
+from danos_desk.killfile import KillFile
 from danos_desk.service import FILL_STREAM, REJECTED_STREAM
 
 T0 = datetime(2026, 7, 15, tzinfo=UTC)
@@ -135,6 +136,10 @@ async def build(
         wal=ModeWAL(tmp_path / "mode.json"),
         thresholds=th or thresholds(),
         max_dispersion=0.10,
+        # Pointed INSIDE tmp_path, always. The default is /data/runtime/KILL,
+        # and a developer who happens to have that file would otherwise see
+        # every desk test halt for a reason no test mentions.
+        killfile=KillFile(tmp_path / "KILL"),
     )
     return svc, broker, bus, runtime
 
@@ -157,6 +162,74 @@ class TestSafetyOrdering:
         out = await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
         assert out.halted
         assert broker.stats.orders_placed == 0
+
+    async def test_the_kill_FILE_beats_everything_too(self, tmp_path: Path) -> None:
+        """`touch data/runtime/KILL` with no database, no runner and no admin
+        page. This is the switch that has to work when the others cannot."""
+        svc, broker, _, _ = await build(tmp_path)
+        (tmp_path / "KILL").write_text("spread blew out")
+
+        out = await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+        assert out.halted
+        assert "spread blew out" in out.detail
+        assert broker.stats.orders_placed == 0
+
+    async def test_the_kill_file_is_checked_FIRST_not_merely_eventually(
+        self, tmp_path: Path
+    ) -> None:
+        """The assertion is on WHICH reason wins, not on whether it stopped.
+
+        Every later check also stops the desk, so "did it place an order" is
+        satisfied wherever this check sits - a mutation moving it below the
+        reconciliation gate passed a suite of eleven tests. With the gate
+        CLOSED and the file present, the outcome must be `halted` with the
+        kill reason, not `held` with "unreconciled". An operator who pulled
+        the switch and reads "unreconciled" learns the switch did nothing.
+        """
+        svc, broker, _, _ = await build(tmp_path, gate_open=False)
+        (tmp_path / "KILL").write_text("pulled by hand")
+
+        out = await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+        assert out.halted, "the kill file must outrank the reconciliation gate"
+        assert not out.held
+        assert "pulled by hand" in out.detail
+        assert broker.stats.orders_placed == 0
+
+    async def test_it_outranks_a_live_mode_and_a_confident_consensus(
+        self, tmp_path: Path
+    ) -> None:
+        svc, broker, _, _ = await build(tmp_path, mode=ExecutionMode.MICRO_LIVE)
+        (tmp_path / "KILL").touch()
+
+        out = await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+        assert out.halted
+        assert broker.stats.orders_placed == 0
+
+    async def test_rearm_does_NOT_clear_the_kill_file(self, tmp_path: Path) -> None:
+        """Nothing inside the system deletes it. Removing the file is a
+        deliberate act on the host, which is the property that makes it worth
+        having as the last resort."""
+        svc, broker, _, _ = await build(tmp_path)
+        (tmp_path / "KILL").touch()
+        svc.rearm("dan")
+
+        out = await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+        assert out.halted
+        assert (tmp_path / "KILL").exists()
+        assert broker.stats.orders_placed == 0
+
+    async def test_removing_the_file_lets_the_desk_work_again(
+        self, tmp_path: Path
+    ) -> None:
+        """No restart, no re-arm, no endpoint. The switch is the file."""
+        svc, broker, _, _ = await build(tmp_path)
+        kill = tmp_path / "KILL"
+        kill.touch()
+        assert (await svc.handle(consensus(), **DEFAULTS)).halted  # type: ignore[arg-type]
+
+        kill.unlink()
+        out = await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+        assert not out.halted
 
     async def test_unreconciled_desk_holds_every_signal(self, tmp_path: Path) -> None:
         svc, broker, _, _ = await build(tmp_path, gate_open=False)

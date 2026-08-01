@@ -185,6 +185,10 @@ services:
       # Venue and feed. Both default to the MT5 bridge on the compose network;
       # point DANOS_MT5_URL at host.docker.internal:8084 to drive the Mac rig,
       # which is the only difference between this and production.
+      # The kill switch of last resort. `touch data/runtime/KILL` on the host
+      # halts the desk with no database, no admin page and no healthy runner -
+      # the three things most likely to be broken when you reach for it.
+      DANOS_KILL_FILE: /data/runtime/KILL
       DANOS_BROKER: ${DANOS_BROKER:-replay}
       DANOS_PROVIDER: ${DANOS_PROVIDER:-mt5}
       DANOS_MT5_URL: ${DANOS_MT5_URL:-http://mt5-bridge:8084}

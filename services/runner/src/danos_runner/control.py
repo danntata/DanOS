@@ -239,6 +239,11 @@ class ControlLoop:
         mode = self._desk.runtime.mode
         evidence = await self._drain.evidence(mode)
         assessment = assess(evidence, self._criteria)
+
+        # The desk halts on EITHER switch, so the page must report either.
+        by_file = self._desk.killfile.engaged()
+        killed = self._desk.runtime.kill_switch_active or by_file
+        reason = self._desk.killfile.reason() if by_file else None
         await self._drain.publish_assessment(
             mode=mode,
             to_mode=assessment.to_mode,
@@ -251,7 +256,13 @@ class ControlLoop:
             unmet=list(assessment.unmet),
             acks=list(assessment.acknowledgements),
             evidence=_evidence_json(evidence),
-            killed=self._desk.runtime.kill_switch_active,
+            # EITHER switch counts. A desk halted by the kill FILE that
+            # renders "armed" on the admin page is the same lie as a
+            # healthcheck reporting green on a dead terminal - and here it
+            # would have an operator wondering why a live-looking desk has
+            # taken no trades all day.
+            killed=killed,
+            kill_reason=reason,
         )
         self.stats.assessments += 1
         return True

@@ -25,6 +25,7 @@ from danos_contracts.mandate import Mandate, SymbolRule
 from danos_data.ports import FakeBus
 from danos_desk import DeskRuntime, DeskService, ModeWAL
 from danos_desk.demotion import DemotionThresholds
+from danos_desk.killfile import KillFile
 from danos_desk.promotion import (
     CROSSING_INTO_REAL_MONEY,
     PromotionCriteria,
@@ -145,6 +146,7 @@ async def build_desk(
             max_forecast_age_seconds=900.0,
         ),
         max_dispersion=0.10,
+        killfile=KillFile(tmp_path / "KILL"),
     )
 
 
@@ -466,6 +468,20 @@ class TestAssessmentPublishing:
         drain = FakeDrain()
         await ControlLoop(desk, drain, clock=lambda: T0).maybe_assess()
         assert drain.published[0]["killed"] is True
+
+    async def test_a_desk_halted_by_the_kill_FILE_also_reports_killed(
+        self, tmp_path: Path
+    ) -> None:
+        """The desk halts on either switch, so the page must report either. A
+        file-halted desk rendering "armed" leaves an operator wondering why a
+        live-looking desk has taken no trades all day."""
+        desk = await build_desk(tmp_path)
+        (tmp_path / "KILL").write_text("manual halt")
+        drain = FakeDrain()
+        await ControlLoop(desk, drain, clock=lambda: T0).maybe_assess()
+
+        assert drain.published[0]["killed"] is True
+        assert "manual halt" in str(drain.published[0]["kill_reason"])
 
     async def test_pnl_is_published_as_a_string(self, tmp_path: Path) -> None:
         desk = await build_desk(tmp_path, mode=ExecutionMode.DEMO)

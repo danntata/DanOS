@@ -4,7 +4,7 @@
           │
           ▼
     ┌─────────────────────────────────────────────────┐
-    │ 1. kill switch active?          ──► HALT        │
+    │ 1. kill switch OR kill file?    ──► HALT        │
     │ 2. reconciliation gate open?    ──► hold        │
     │ 3. mode permits sending?        ──► shadow/paper│
     │ 4. consensus says trade?        ──► veto/no-op  │
@@ -65,6 +65,7 @@ from danos_desk.demotion import (
     apply_demotion,
     evaluate,
 )
+from danos_desk.killfile import KillFile
 from danos_desk.notify import Alert, Notifier, NullNotifier
 from danos_desk.reconcile import ReconciliationGate
 
@@ -124,6 +125,7 @@ class DeskService:
         thresholds: DemotionThresholds,
         max_dispersion: float,
         notifier: Notifier | None = None,
+        killfile: KillFile | None = None,
     ) -> None:
         self._broker = broker
         self._bus = bus
@@ -136,6 +138,12 @@ class DeskService:
         # logged at warning, so silence is attributable.
         self._notifier = notifier or NullNotifier()
         self._max_dispersion = max_dispersion
+        # A real KillFile by default, never None. A kill switch that is off
+        # unless someone remembered to wire it is not a kill switch.
+        # PUBLIC. The control loop reads it to report kill state on the admin
+        # page, and reaching through a private attribute to do that is how the
+        # two end up disagreeing about whether the desk is halted.
+        self.killfile = killfile or KillFile.from_env()
 
     # ── the loop ────────────────────────────────────────────────────────────
     async def handle(
@@ -152,8 +160,21 @@ class DeskService:
         trace = trace_id or new_trace()
 
         # 1. Kill means kill. Cheapest check, most absolute.
+        #
+        # BOTH switches, on the same line, before anything else. The in-memory
+        # flag is set by the admin path, which needs Postgres, the runner's
+        # control loop and the config container all working. The file needs a
+        # disk. On the day you actually reach for a kill switch, the difference
+        # between those two is the whole point of having the second one.
         if self.runtime.kill_switch_active:
             return CycleOutcome(halted=True, detail="kill switch active")
+        if self.killfile.engaged():
+            # NOT named `reason`: that name is bound further down to the
+            # mandate's RejectReason, and shadowing it here silently retyped
+            # the L3 rejection path to str.
+            why = self.killfile.reason()
+            log.critical("KILL FILE present at %s: %s", self.killfile.path, why)
+            return CycleOutcome(halted=True, detail=f"kill file: {why}")
 
         # 2. An unreconciled desk has no business trading.
         if not self._gate.is_open:
