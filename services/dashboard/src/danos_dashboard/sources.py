@@ -20,7 +20,10 @@ from typing import Any
 from danos_dashboard.readmodel import (
     BudgetState,
     DecisionRow,
+    DeskDetail,
     DeskState,
+    EquityPoint,
+    FillRow,
     Reading,
     Snapshot,
     SymbolFreshness,
@@ -30,6 +33,13 @@ log = logging.getLogger("danos.dashboard.sources")
 
 RECENT_DECISIONS = 25
 RECENT_REJECTIONS = 15
+RECENT_FILLS = 200
+
+# An INTERVAL literal cannot take a bind parameter, but make_interval() is an
+# ordinary function and can - so the window is a real parameter rather than an
+# f-string the caller influences. Clamped as well, because an unbounded window
+# on a hypertable is a full history scan on every 20-second poll.
+MAX_WINDOW_HOURS = 24 * 30
 
 
 class TimescaleSource:
@@ -240,6 +250,70 @@ class TimescaleSource:
         return out
 
 
+    async def desk_detail(self, window_hours: int) -> DeskDetail:
+        """The desk view over a bounded window.
+
+        `equity` and `fills` are real tables, not the events log - they are
+        what the broker reported, written by the reconciler. The rest of this
+        file reads events on purpose; here the broker's own numbers ARE the
+        record, and deriving them from events would put a second opinion on
+        the screen next to the account statement.
+        """
+        window = max(1, min(window_hours, MAX_WINDOW_HOURS))
+        async with self._pool.acquire() as conn:
+            equity_rows = await conn.fetch(
+                "SELECT ts, equity, balance, drawdown_pct FROM equity "
+                "WHERE ts > now() - make_interval(hours => $1) ORDER BY ts",
+                window,
+            )
+            fill_rows = await conn.fetch(
+                "SELECT ts, symbol, side, volume, fill_price, expected_price, "
+                "slippage_bps, fee, mode, trace_id FROM fills "
+                "WHERE ts > now() - make_interval(hours => $1) "
+                "ORDER BY ts DESC LIMIT $2",
+                window,
+                RECENT_FILLS,
+            )
+            desk = await self._desk(conn)
+
+        return DeskDetail(
+            window_hours=window,
+            equity_curve=[
+                EquityPoint(
+                    ts=r["ts"],
+                    equity=_decimal(r["equity"]) or Decimal(0),
+                    balance=_decimal(r["balance"]) or Decimal(0),
+                    drawdown_pct=float(r["drawdown_pct"] or 0.0),
+                )
+                for r in equity_rows
+            ],
+            # Newest first, and left that way: a blotter is read top-down for
+            # "what just happened", not chronologically from the window's edge.
+            fills=[
+                FillRow(
+                    ts=r["ts"],
+                    symbol=str(r["symbol"]),
+                    side=str(r["side"]),
+                    volume=_decimal(r["volume"]) or Decimal(0),
+                    fill_price=_decimal(r["fill_price"]) or Decimal(0),
+                    expected_price=_decimal(r["expected_price"]) or Decimal(0),
+                    slippage_bps=float(r["slippage_bps"] or 0.0),
+                    fee=_decimal(r["fee"]) or Decimal(0),
+                    mode=str(r["mode"]),
+                    trace_id=str(r["trace_id"]),
+                )
+                for r in fill_rows
+            ],
+            # Carried as a Reading, not an int: "0 open positions" and "the
+            # desk has not reported in an hour" look identical as a number
+            # and mean opposite things.
+            open_positions=Reading(
+                value=desk.value.open_positions if desk.value else None,
+                observed_at=desk.observed_at,
+            ),
+        )
+
+
 def _decimal(value: Any) -> Decimal | None:
     if value is None:
         return None
@@ -260,9 +334,13 @@ class FakeSource:
             budget=Reading.missing(),
         )
         self.traces: dict[str, list[dict[str, Any]]] = {}
+        self.desk_detail_value: DeskDetail | None = None
 
     async def snapshot(self) -> Snapshot:
         return self.snapshot_value
 
     async def trace(self, trace_id: str) -> list[dict[str, Any]]:
         return self.traces.get(trace_id, [])
+
+    async def desk_detail(self, window_hours: int) -> DeskDetail:
+        return self.desk_detail_value or DeskDetail(window_hours=window_hours)

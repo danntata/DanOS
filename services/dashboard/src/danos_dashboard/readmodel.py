@@ -153,6 +153,92 @@ class Snapshot:
         return "live"
 
 
+@dataclass(frozen=True, slots=True)
+class EquityPoint:
+    ts: datetime
+    equity: Decimal
+    balance: Decimal
+    drawdown_pct: float
+
+
+@dataclass(frozen=True, slots=True)
+class FillRow:
+    """One execution as the broker reported it.
+
+    `expected_price` is carried alongside `fill_price` so slippage is a
+    difference the operator can check, not a number the desk asserts.
+    """
+
+    ts: datetime
+    symbol: str
+    side: str
+    volume: Decimal
+    fill_price: Decimal
+    expected_price: Decimal
+    slippage_bps: float
+    fee: Decimal
+    mode: str
+    trace_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class DeskDetail:
+    """The desk view: what the account did over a window, and what it cost.
+
+    P&L HERE IS THE EQUITY DELTA, NOT A SUM OVER FILLS. Fills are unpaired -
+    an open position has an entry and no exit - so adding them up produces a
+    number that looks like profit and is really "money that changed hands".
+    The equity curve is what the broker says the account is worth, which is
+    the only P&L that reconciles.
+    """
+
+    window_hours: int
+    equity_curve: list[EquityPoint] = field(default_factory=list)
+    fills: list[FillRow] = field(default_factory=list)
+    open_positions: Reading[int] = field(default_factory=Reading[int].missing)
+
+    @property
+    def pnl(self) -> Decimal | None:
+        """None, NOT zero, when the window cannot support the claim.
+
+        Zero renders as "flat", which is an assertion about the account. One
+        equity sample - or none - supports no assertion at all, and a desk
+        that has never reported must not display a calm 0.00.
+        """
+        if len(self.equity_curve) < 2:
+            return None
+        return self.equity_curve[-1].balance - self.equity_curve[0].balance
+
+    @property
+    def max_drawdown_pct(self) -> float | None:
+        if not self.equity_curve:
+            return None
+        return max(p.drawdown_pct for p in self.equity_curve)
+
+    @property
+    def fees(self) -> Decimal:
+        return sum((f.fee for f in self.fills), Decimal(0))
+
+    @property
+    def slippage_bias_bps(self) -> float | None:
+        """The SIGNED mean. A mean of absolute values would hide the only
+        thing worth knowing: whether the venue is consistently filling us on
+        the wrong side. Symmetric noise averages to zero; a bias does not."""
+        if not self.fills:
+            return None
+        return sum(f.slippage_bps for f in self.fills) / len(self.fills)
+
+    @property
+    def worst_slippage_bps(self) -> float | None:
+        if not self.fills:
+            return None
+        return max(f.slippage_bps for f in self.fills)
+
+    @property
+    def any_data(self) -> bool:
+        return bool(self.equity_curve or self.fills)
+
+
 @runtime_checkable
 class DashboardSource(Protocol):
     """Where a Snapshot comes from. A Protocol so the page can be built and
@@ -161,3 +247,5 @@ class DashboardSource(Protocol):
     async def snapshot(self) -> Snapshot: ...  # pragma: no cover - protocol
 
     async def trace(self, trace_id: str) -> list[dict[str, Any]]: ...  # pragma: no cover
+
+    async def desk_detail(self, window_hours: int) -> DeskDetail: ...  # pragma: no cover

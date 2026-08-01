@@ -24,11 +24,12 @@ from typing import Any
 
 from danos_webauth import build_auth
 from danos_webauth.middleware import install_auth
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from danos_dashboard.desk_page import render_desk_page
 from danos_dashboard.page import render_page
-from danos_dashboard.readmodel import DashboardSource, Snapshot
+from danos_dashboard.readmodel import DashboardSource, DeskDetail, Snapshot
 from danos_dashboard.sources import FakeSource, TimescaleSource
 
 log = logging.getLogger("danos.dashboard")
@@ -76,6 +77,34 @@ def snapshot_to_json(snapshot: Snapshot, now: datetime | None = None) -> dict[st
         "freshness": [_jsonable(asdict(f)) for f in snapshot.freshness],
         "rejections": _jsonable(snapshot.rejections),
         "event_counts": snapshot.event_counts,
+    }
+
+
+def desk_to_json(detail: DeskDetail, now: datetime | None = None) -> dict[str, Any]:
+    """Serialise a DeskDetail WITH the derived figures already computed.
+
+    The derivations live in the read model, not the browser, so the page can
+    never disagree with the API about what the P&L was - and so `pnl: null`
+    stays null all the way to the screen instead of becoming a JavaScript 0.
+    """
+    ts = now or datetime.now(UTC)
+    pos = detail.open_positions
+    return {
+        "window_hours": detail.window_hours,
+        "any_data": detail.any_data,
+        "pnl": _jsonable(detail.pnl),
+        "max_drawdown_pct": detail.max_drawdown_pct,
+        "fees": _jsonable(detail.fees),
+        "slippage_bias_bps": detail.slippage_bias_bps,
+        "worst_slippage_bps": detail.worst_slippage_bps,
+        "equity_points": len(detail.equity_curve),
+        "equity_curve": [_jsonable(asdict(p)) for p in detail.equity_curve],
+        "fills": [_jsonable(asdict(f)) for f in detail.fills],
+        "open_positions": {
+            "value": pos.value,
+            "status": pos.status(ts),
+            "observed_at": pos.observed_at.isoformat() if pos.observed_at else None,
+        },
     }
 
 
@@ -127,6 +156,17 @@ def create_app(source: DashboardSource | None = None) -> FastAPI:
     async def api_snapshot() -> JSONResponse:
         snap = await _source().snapshot()
         return JSONResponse(snapshot_to_json(snap))
+
+    @app.get("/desk", response_class=HTMLResponse)
+    async def desk() -> HTMLResponse:
+        return HTMLResponse(render_desk_page())
+
+    @app.get("/api/desk")
+    async def api_desk(hours: int = Query(default=24, ge=1, le=24 * 30)) -> JSONResponse:
+        # Bounded by FastAPI rather than by the source: an unbounded window on
+        # a hypertable is a scan of the entire history on every poll.
+        detail = await _source().desk_detail(hours)
+        return JSONResponse(desk_to_json(detail))
 
     @app.get("/api/trace/{trace_id}")
     async def api_trace(trace_id: str) -> JSONResponse:

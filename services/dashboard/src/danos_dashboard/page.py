@@ -84,6 +84,13 @@ _PAGE = """<!doctype html>
     font-family: var(--mono); font-size: .74rem; letter-spacing: .06em;
     text-transform: uppercase; color: var(--navy-soft);
   }
+  .tools { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  nav a {
+    font-family: var(--mono); font-size: .7rem; letter-spacing: .1em;
+    text-transform: uppercase; color: var(--navy-soft); text-decoration: none;
+    border-bottom: 1px solid transparent; padding-bottom: 2px;
+  }
+  nav a:hover, nav a[aria-current] { color: var(--navy); border-bottom-color: var(--brass); }
 
   /* ── the banner that refuses to be quiet ──────────────────── */
   .banner {
@@ -249,7 +256,14 @@ _PAGE = """<!doctype html>
       <h1>DanOS</h1>
       <span class="sub">Mission Control</span>
     </div>
-    <div class="stamp" id="stamp">connecting…</div>
+    <div class="tools">
+      <nav>
+        <a href="/" aria-current="page">Mission Control</a>
+        &nbsp;·&nbsp;
+        <a href="/desk">Desk</a>
+      </nav>
+      <div class="stamp" id="stamp">connecting…</div>
+    </div>
   </header>
 
   <div class="banner absent" id="banner">
