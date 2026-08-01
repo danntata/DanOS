@@ -11,8 +11,28 @@
 set -euo pipefail
 
 BRIDGE="${DANOS_MT5_URL:-http://127.0.0.1:8084}"
-: "${DANOS_MT5_TOKEN:?set DANOS_MT5_TOKEN (bootstrap.sh generates it)}"
-: "${DANOS_MT5_LOGIN:?set DANOS_MT5_LOGIN to the account this rig is bound to}"
+# Read from .env by default so the common case needs no exports. bootstrap.sh
+# generates DANOS_MT5_TOKEN; the earlier message said so without saying WHERE
+# it ended up, which sent at least one person to re-run bootstrap looking for it.
+ENV_FILE="${DANOS_ENV_FILE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.env}"
+if [[ -f "$ENV_FILE" ]]; then
+  DANOS_MT5_TOKEN="${DANOS_MT5_TOKEN:-$(grep -E '^DANOS_MT5_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)}"
+  DANOS_MT5_LOGIN="${DANOS_MT5_LOGIN:-$(grep -E '^DANOS_MT5_LOGIN=' "$ENV_FILE" | cut -d= -f2- || true)}"
+fi
+export DANOS_MT5_TOKEN DANOS_MT5_LOGIN
+
+if [[ -z "${DANOS_MT5_TOKEN:-}" ]]; then
+  echo "  DANOS_MT5_TOKEN is not set and not in ${ENV_FILE}."
+  echo "  Run ./scripts/bootstrap.sh - it writes the token INTO .env."
+  exit 1
+fi
+if [[ -z "${DANOS_MT5_LOGIN:-}" ]]; then
+  echo "  DANOS_MT5_LOGIN is not set. It is the account this rig binds to, and"
+  echo "  it is deliberately NOT read from the vault: the guard has to be told"
+  echo "  which account you EXPECT, not which one the terminal happens to be on."
+  echo "  Example:  DANOS_MT5_LOGIN=52983217 ./scripts/mt5-smoke.sh XAUUSD"
+  exit 1
+fi
 SYMBOL="${1:-XAUUSD}"
 export SMOKE_SYMBOL="$SYMBOL"
 

@@ -48,10 +48,37 @@ ok "${FREE_GB}GB free disk"
 # ── 3. Ports ─────────────────────────────────────────────────────────────────
 # shellcheck disable=SC1091
 [[ -f .env ]] && set -a && source .env && set +a || true
+# Ports DanOS itself already publishes. Without this, bootstrap refuses to run
+# BECAUSE DANOS IS RUNNING - which is exactly backwards for a script that is
+# meant to be safe to re-run, and the error blames "whatever holds it" while
+# the thing holding it is us.
+ours=""
+if command -v docker >/dev/null 2>&1; then
+  # `|| true`: grep exits 1 when nothing is published, and under `set -e` an
+  # assignment from a failing command substitution ends the script - silently,
+  # right after the disk check. Same trap that once made a CLEAN secret scan
+  # exit early.
+  # Publishers renders as [{127.0.0.1 5432 5432 tcp}] - the PUBLISHED port is
+  # the field after the address. An earlier version grepped for '5432->', which
+  # is docker ps's format and not compose's, so it matched nothing and every
+  # port looked foreign.
+  #
+  # `|| true`: grep exits 1 when nothing is published, and under `set -e` an
+  # assignment from a failing command substitution ends the script - silently,
+  # right after the disk check. Same trap that once made a CLEAN secret scan
+  # exit early.
+  ours="$(docker compose ps --format '{{.Publishers}}' 2>/dev/null \
+          | grep -oE '\{[0-9.]+ [0-9]+' | awk '{print $2}' | sort -u | tr '\n' ' ' || true)"
+fi
+
 for spec in "${DANOS_DB_PORT:-5432}:postgres" "${DANOS_REDIS_PORT:-6379}:redis" "${DANOS_CONFIG_PORT:-8081}:config"; do
   port="${spec%%:*}"; name="${spec##*:}"
+  if [[ " $ours " == *" $port "* ]]; then
+    ok "port $port ($name) held by DanOS itself"
+    continue
+  fi
   if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
-    die "port $port ($name) is already in use" \
+    die "port $port ($name) is already in use by something that is not DanOS" \
         "Stop whatever holds it, or change DANOS_$(echo "$name" | tr '[:lower:]' '[:upper:]')_PORT in .env"
   fi
 done
