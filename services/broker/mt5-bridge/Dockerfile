@@ -52,6 +52,7 @@ RUN wget -q "https://www.python.org/ftp/python/${PYTHON_WIN_VERSION}/python-${PY
 
 COPY services/broker/mt5-bridge/entrypoint.sh /entrypoint.sh
 COPY services/broker/mt5-bridge/rpyc_server.py /opt/rpyc_server.py
+COPY services/broker/mt5-bridge/bridge_server.py /opt/bridge_server.py
 RUN chmod +x /entrypoint.sh
 
 # 18812 RPyC (bound to the compose network only, never published)

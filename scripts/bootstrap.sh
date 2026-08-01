@@ -99,6 +99,7 @@ gen_password() {
 
 gen_password DANOS_DB_PASSWORD
 gen_password DANOS_DASHBOARD_PASSWORD
+gen_password DANOS_MT5_TOKEN
 chmod 600 .env
 
 # The config container must run as the uid that owns the 0600 master key.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MT5 bridge entrypoint. Xvfb -> Wine -> MT5 terminal -> RPyC.
+# MT5 bridge entrypoint. Xvfb -> Wine -> MT5 terminal -> REST bridge.
 #
 # First run is NOT unattended, and pretending otherwise wastes a day. MT5 shows
 # a login dialog and AutoTrading must be enabled by hand once. Open noVNC on
@@ -119,9 +119,9 @@ install_python() {
   # The abort happens at IMPORT time, so every single call into MetaTrader5
   # dies before it does anything. Pinning here rather than hoping pip resolves
   # a compatible version on its own.
-  log "installing MetaTrader5 + rpyc (WINDOWS wheels, inside the prefix)"
+  log "installing MetaTrader5 + FastAPI (WINDOWS wheels, inside the prefix)"
   wine "${WIN_PY}" -m pip install --no-warn-script-location \
-      "numpy<2" MetaTrader5 rpyc \
+      "numpy<2" MetaTrader5 fastapi "uvicorn[standard]" \
     || { log "FAILED: pip install inside wine"; exit 1; }
 
   # Prove the three imports work NOW, at install time, rather than discovering
@@ -131,13 +131,13 @@ install_python() {
   log "verifying the imports"
   rm -f "${WINEPREFIX}/drive_c/danos-import-check.txt"
   wine "${WIN_PY}" -c "
-import MetaTrader5, rpyc, numpy, pathlib
+import MetaTrader5, fastapi, uvicorn, numpy, pathlib
 pathlib.Path(r'C:\\danos-import-check.txt').write_text(
-    'MetaTrader5 ' + MetaTrader5.__version__ + ' | rpyc ' + rpyc.__version__ +
+    'MetaTrader5 ' + MetaTrader5.__version__ + ' | fastapi ' + fastapi.__version__ +
     ' | numpy ' + numpy.__version__)
 " || true
   if [[ ! -f "${WINEPREFIX}/drive_c/danos-import-check.txt" ]]; then
-    log "FAILED: MetaTrader5/rpyc/numpy do not import under wine"
+    log "FAILED: MetaTrader5/fastapi/uvicorn/numpy do not import under wine"
     log "  this is the check that exists so a broken prefix cannot look healthy"
     exit 1
   fi
@@ -162,7 +162,7 @@ install_terminal() {
 
   # THIS IS WHERE AN ARM HOST ACTUALLY STOPS, and it is worth being precise
   # because everything BEFORE it succeeds and invites the wrong conclusion:
-  # Xvfb, the Wine prefix, Windows Python, MetaTrader5, rpyc, numpy, and even
+  # Xvfb, the Wine prefix, Windows Python, MetaTrader5, FastAPI, numpy, and even
   # Wine GUI apps (winecfg, notepad) all run fine under emulation.
   #
   # mt5setup.exe is a genuine amd64 PE, and it dies in Wine's exception
@@ -208,14 +208,14 @@ serve() {
   install_terminal
   start_terminal
 
-  log "starting RPyC server"
+  log "starting the REST bridge on :${DANOS_BRIDGE_PORT:-8084}"
   log ""
   log "  IF THIS IS THE FIRST RUN: open noVNC, log into account"
   log "  ${DANOS_MT5_LOGIN:-<login>} on ${DANOS_MT5_SERVER:-<server>}, then"
   log "  ENABLE THE AUTOTRADING BUTTON. Without it every order is rejected"
   log "  with retcode 10027 while everything else looks perfectly healthy."
   log ""
-  exec wine "${WIN_PY}" /opt/rpyc_server.py
+  exec wine "${WIN_PY}" /opt/bridge_server.py
 }
 
 healthcheck() {
