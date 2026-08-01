@@ -97,6 +97,28 @@ gen_password() {
   ok "generated ${var}"
 }
 
+# Backfill any NON-SECRET key that .env.example has gained since this .env was
+# created. Without this an existing install silently lacks new variables, and
+# because compose uses `:?` guards for the ones that must not default, EVERY
+# compose command fails - including builds of unrelated services. The failure
+# names the variable but not the reason it is suddenly missing.
+backfill_env() {
+  local added=0 key
+  while IFS= read -r line; do
+    [[ "$line" =~ ^[A-Z_]+= ]] || continue
+    key="${line%%=*}"
+    grep -qE "^${key}=" .env && continue
+    # Never copy a value into a secret slot; gen_password owns those.
+    case "$key" in *PASSWORD*|*TOKEN*|*SECRET*|*KEY*) printf '%s=\n' "$key" >> .env ;;
+                   *) printf '%s\n' "$line" >> .env ;;
+    esac
+    added=$((added + 1))
+  done < .env.example
+  [[ $added -gt 0 ]] && ok "backfilled ${added} new setting(s) from .env.example"
+  return 0
+}
+backfill_env
+
 gen_password DANOS_DB_PASSWORD
 gen_password DANOS_DASHBOARD_PASSWORD
 gen_password DANOS_MT5_TOKEN

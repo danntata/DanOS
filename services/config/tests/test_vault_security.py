@@ -118,14 +118,35 @@ class TestSecretStore:
         with pytest.raises(ValueError, match="invalid secret name"):
             store.put("../../etc/passwd", "x")
 
-    def test_fingerprint_is_last_four_only(self, store: SecretStore) -> None:
-        store.put("fred_api_key", "abcdefghijkl9876")
-        assert store.fingerprint("fred_api_key") == "9876"
+    def test_the_fingerprint_contains_no_part_of_the_value(self, store: SecretStore) -> None:
+        """It used to be the last four characters. Harmless for a 40-char API
+        key, NOT harmless for a password: four of about twelve characters is a
+        meaningful fraction of the search space, shown on screen and in any
+        screenshot of it."""
+        secret_value = "hunter2-with-a-tail-9876"  # danos:allow-secret
+        store.put("mt5_password", secret_value)
+        fp = store.fingerprint("mt5_password")
+        assert fp is not None
+        assert fp not in secret_value
+        for i in range(len(secret_value) - 3):
+            assert secret_value[i : i + 4] not in fp
 
-    def test_short_secret_is_fully_masked(self, store: SecretStore) -> None:
-        # Never partially reveal a short secret - 4 of 6 chars is most of it.
-        store.put("fred_api_key", "abc12")
-        assert store.fingerprint("fred_api_key") == "****"
+    def test_a_short_secret_leaks_nothing_either(self, store: SecretStore) -> None:
+        short = "abc12"  # danos:allow-secret
+        store.put("mt5_password", short)
+        fp = store.fingerprint("mt5_password")
+        assert fp is not None
+        assert short not in fp
+
+    def test_the_fingerprint_is_stable_and_discriminating(self, store: SecretStore) -> None:
+        """It still has to answer 'is this the key I just set?' and 'did it
+        change?' - the two questions it exists for."""
+        store.put("fred_api_key", "value-one-here")
+        first = store.fingerprint("fred_api_key")
+        store.put("fred_api_key", "value-one-here")
+        assert store.fingerprint("fred_api_key") == first, "stable for the same value"
+        store.put("fred_api_key", "value-two-here")
+        assert store.fingerprint("fred_api_key") != first, "changes when the value does"
 
     def test_overwrite_is_atomic_and_leaves_no_tmp(
         self, store: SecretStore, tmp_path: Path
@@ -353,3 +374,70 @@ class TestUntestedIsNotValid:
         assert render(ValidationResult.passed()) == "valid"
         assert render(ValidationResult.failed("x")) == "invalid"
         assert render(ValidationResult.untested()) == "untested"
+
+
+class TestTheVaultPage:
+    """The page is write-only BY CONSTRUCTION, not by policy.
+
+    /keys has no value field, so the page cannot render a secret even if its
+    JavaScript tried to. That is a stronger guarantee than a permission check,
+    which can be misconfigured.
+    """
+
+    def test_the_page_is_served(self) -> None:
+        from danos_config.page import render_vault_page
+
+        html = render_vault_page()
+        assert "DanOS" in html
+        assert "Vault" in html
+
+    def test_it_never_asks_for_a_value(self) -> None:
+        """There is no reveal endpoint. A page that fetched one would 404
+        forever; a page that expected `k.value` would render undefined."""
+        from danos_config.page import render_vault_page
+
+        html = render_vault_page()
+        assert "/reveal" not in html
+        assert "k.value" not in html
+        assert ".value)" not in html.replace("input.value", "")
+
+    def test_inputs_are_password_type_with_autocomplete_off(self) -> None:
+        """A plain text field is shoulder-readable and lands in form history;
+        an autocompleting one invites a password manager to fill an unrelated
+        credential into a field that writes to a trading vault."""
+        from danos_config.page import render_vault_page
+
+        html = render_vault_page()
+        assert 'type="password"' in html
+        assert 'autocomplete="off"' in html
+
+    def test_the_field_is_cleared_after_submitting(self) -> None:
+        """A secret sitting in a DOM node is a secret in a screenshot."""
+        from danos_config.page import render_vault_page
+
+        assert render_vault_page().count('input.value = ""') >= 2
+
+    def test_saved_is_not_reported_as_valid(self) -> None:
+        """A key that was stored but could not be proven must not render as
+        working - that is the untested-as-valid bug this project already had
+        once, on a broker password."""
+        from danos_config.page import render_vault_page
+
+        html = render_vault_page()
+        assert 'body.status === "valid"' in html
+        assert "NOT verified" in html
+
+    def test_it_is_self_contained(self) -> None:
+        from danos_config.page import render_vault_page
+
+        html = render_vault_page()
+        for offender in ("http://", "cdn.", "unpkg", "googleapis"):
+            assert offender not in html, offender
+
+    def test_the_route_is_registered_and_is_a_GET(self) -> None:
+        from danos_config.app import create_app
+
+        app = create_app(Path("/tmp/danos-test-page-routes"))  # noqa: S108
+        root = [r for r in app.routes if getattr(r, "path", None) == "/"]
+        assert root, "the vault page is not served at /"
+        assert set(root[0].methods) <= {"GET", "HEAD"}  # type: ignore[attr-defined]

@@ -7,7 +7,7 @@
       │ SecretStore   │  XSalsa20-Poly1305, per-secret random nonce
       │  put(name,v)  │  ── encrypt ──► store/<name>.sealed
       │  get(name)    │  ── decrypt ──► plaintext (INTERNAL CALLERS ONLY)
-      │  fingerprint  │  ── last 4 chars, for display. Nothing else, ever.
+      │  fingerprint  │  ── HMAC-derived short id. NEVER characters of the value.
       └───────────────┘
 
 WHAT THIS PROTECTS AGAINST: a leaked container image, a stolen database backup,
@@ -21,6 +21,8 @@ the PRD and README; encryption that oversells itself is worse than none.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import stat
 from pathlib import Path
@@ -91,6 +93,9 @@ class SecretStore:
             msg = f"master key must be {KEY_BYTES} bytes"
             raise ValueError(msg)
         self._box = secret.SecretBox(master_key)
+        # Kept for fingerprinting. Never written anywhere; the sealed files
+        # are the only thing that touches disk.
+        self._master_key = master_key
         self._dir = store_dir
         self._dir.mkdir(parents=True, exist_ok=True)
         self._enforce_store_permissions()
@@ -170,14 +175,21 @@ class SecretStore:
         return sorted(p.stem for p in self._dir.glob("*.sealed"))
 
     def fingerprint(self, name: str) -> str | None:
-        """Last 4 characters, for display only.
+        """A DERIVED short id, not characters of the secret.
 
-        Enough to tell two keys apart at a glance, useless to a shoulder-surfer.
-        Short secrets are fully masked rather than partially revealed.
+        This used to return the last 4 characters. For a 40-character API key
+        that is a standard identification convention and harmless. For a
+        PASSWORD it is not: a password is not an identifier, and four of about
+        twelve characters is a meaningful fraction of the search space handed
+        to anyone who sees the screen or a screenshot of it.
+
+        An HMAC over the master key answers the same questions - "is this the
+        key I just set?", "did this change?" - and discloses nothing. It cannot
+        be brute-forced back to the value the way a plain hash of a low-entropy
+        password could, because an attacker would need the master key, and if
+        they have that the fingerprint is the least of it.
         """
         value = self.get(name)
         if value is None:
             return None
-        if len(value) < 8:
-            return "*" * 4
-        return value[-4:]
+        return hmac.new(self._master_key, value.encode(), hashlib.sha256).hexdigest()[:6]

@@ -24,10 +24,12 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from danos_config import redaction
 from danos_config.crypto import SecretStore, VaultLockedError, load_master_key
+from danos_config.page import render_vault_page
 from danos_config.registry import (
     REGISTRY,
     KeyGroup,
@@ -52,7 +54,10 @@ class KeyStatus(BaseModel):
     group: KeyGroup
     label: str
     is_set: bool
-    fingerprint: str | None = Field(default=None, description="Last 4 chars, display only")
+    fingerprint: str | None = Field(
+        default=None,
+        description="HMAC-derived short id. Identifies a key without disclosing it.",
+    )
     status: str = Field(description="valid | invalid | untested | optional | not_set")
     required_by: list[str]
     optional: bool
@@ -141,6 +146,16 @@ def create_app(store_dir: Path = STORE_DIR) -> FastAPI:
         redaction.SECRETS.clear()
 
     app = FastAPI(title="DanOS config", version="0.1.0", lifespan=lifespan)
+
+    @app.get("/", response_class=HTMLResponse)
+    async def vault_page() -> HTMLResponse:
+        """The one pane for every key.
+
+        WRITE-ONLY: it renders from /keys, which has no value field, so the
+        page cannot display a secret. That is structural, not a policy the UI
+        chooses to honour.
+        """
+        return HTMLResponse(render_vault_page())
 
     @app.get("/health")
     def health() -> dict[str, Any]:
