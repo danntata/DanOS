@@ -1,0 +1,134 @@
+name: CI
+
+# The architecture guards are the reason this file exists. Everything else
+# (lint, types, unit tests) would be noticed the next time someone ran them
+# locally. The guards - core never imports a strategy, no crypto venues, no
+# in-process AGPL imports - protect decisions that are invisible in a diff and
+# expensive to discover later, and they only hold if something enforces them on
+# every push.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # A superseded run tells you about code nobody is going to merge.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_FROZEN: "1"
+
+jobs:
+  guards:
+    name: Architecture guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --all-packages
+      # Run FIRST and as their own job. A licence or asset-class violation
+      # should fail before anyone reads a lint diff, and it should be obvious
+      # from the job name which kind of failure it is.
+      - name: Boundaries (strategy / crypto / AGPL)
+        run: uv run pytest tests/test_architecture.py -v
+
+  quality:
+    name: Lint, format, types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --all-packages
+      - name: ruff check
+        run: uv run ruff check .
+      - name: ruff format --check
+        run: uv run ruff format --check .
+      - name: mypy
+        run: uv run mypy packages services strategies tests
+
+  tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --all-packages
+      # -m "not integration": the integration suite needs Timescale and Redis
+      # and SKIPS itself when they are absent. A skip reads as a pass, so it is
+      # excluded here explicitly and run in its own job below - otherwise this
+      # job would go green while silently testing nothing against a database.
+      - name: pytest
+        run: uv run pytest -m "not integration" -q
+
+  integration:
+    name: Integration (real Timescale + Redis)
+    runs-on: ubuntu-latest
+    services:
+      timescale:
+        image: timescale/timescaledb:latest-pg16
+        env:
+          POSTGRES_DB: danos
+          POSTGRES_USER: danos
+          POSTGRES_PASSWORD: ci-not-a-real-secret
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U danos -d danos"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --all-packages
+
+      - name: Apply migrations
+        env:
+          PGPASSWORD: ci-not-a-real-secret
+          # Read by 004 via psql \getenv. Not a secret in any real sense - this
+          # database exists for ninety seconds and is thrown away.
+          DANOS_DASHBOARD_PASSWORD: ci-not-a-real-secret
+        run: |
+          for f in db/migrations/*.sql; do
+            echo "── $f"
+            psql -h localhost -U danos -d danos -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+      - name: pytest -m integration
+        env:
+          DANOS_DB_PASSWORD: ci-not-a-real-secret
+          DANOS_DB_USER: danos
+          DANOS_DB_NAME: danos
+        run: |
+          # -p no:cacheprovider so a skip cannot be inherited from a cache.
+          # If these tests skip HERE, that is a failure: the whole point of the
+          # job is that the containers are up.
+          uv run pytest -m integration -q -rs -p no:cacheprovider
+
+  secrets:
+    name: No secrets in the diff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan tracked files for credential shapes
+        run: bash scripts/scan-secrets.sh

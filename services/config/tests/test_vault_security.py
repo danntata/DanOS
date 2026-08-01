@@ -75,13 +75,16 @@ class TestMasterKey:
 
 class TestSecretStore:
     def test_round_trip(self, store: SecretStore) -> None:
-        store.put("anthropic_api_key", "sk-ant-secret-value-12345")
-        assert store.get("anthropic_api_key") == "sk-ant-secret-value-12345"
+        # danos:allow-secret - fabricated, and shaped like a real key ON PURPOSE
+        fake_key = "sk-ant-secret-value-12345"  # danos:allow-secret
+        store.put("anthropic_api_key", fake_key)
+        assert store.get("anthropic_api_key") == fake_key
 
     def test_ciphertext_on_disk_does_not_contain_plaintext(
         self, store: SecretStore, tmp_path: Path
     ) -> None:
-        secret_value = "sk-ant-VERY-SECRET-abcdef"
+        # Shaped like the real thing so the ciphertext check is meaningful.
+        secret_value = "sk-ant-VERY-SECRET-abcdef"  # danos:allow-secret
         store.put("anthropic_api_key", secret_value)
         blob = (tmp_path / "vault" / "anthropic_api_key.sealed").read_bytes()
         assert secret_value.encode() not in blob
