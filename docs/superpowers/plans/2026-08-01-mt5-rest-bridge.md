@@ -966,43 +966,43 @@ Expected: FAIL — `NotImplementedError`
 - [ ] **Step 3: Implement — replace the two stubs in `rest.py`**
 
 ```python
-async def place(self, order: OrderValidated) -> Fill:
-    """Place one order. Retried at most once, ALWAYS with the same key.
+    async def place(self, order: OrderValidated) -> Fill:
+        """Place one order. Retried at most once, ALWAYS with the same key.
 
-    The key is generated here, by the caller, because the caller is what
-    retries. A timeout leaves "never arrived" and "filled, reply lost"
-    indistinguishable, and a blind retry doubles a position - so the second
-    attempt carries the first attempt's key and the bridge replays the
-    recorded fill instead of placing again.
+        The key is generated here, by the caller, because the caller is what
+        retries. A timeout leaves "never arrived" and "filled, reply lost"
+        indistinguishable, and a blind retry doubles a position - so the second
+        attempt carries the first attempt's key and the bridge replays the
+        recorded fill instead of placing again.
 
-    A process restart loses the key, and that is correct: after a restart
-    the reconciliation gate is closed and the desk must re-read positions()
-    before it sends anything at all.
-    """
-    key = new_id()
-    body = PlaceRequest(order=order.model_dump(mode="json"), idempotency_key=key).model_dump(
-        mode="json"
-    )
-
-    try:
-        raw = await self._request("POST", "/place", body)
-    except BrokerUnavailableError:
-        # ONE retry, same key. Unreachable might mean the order landed.
-        log.warning("place() did not answer; retrying ONCE with the same key")
-        raw = await self._request("POST", "/place", body)
-
-    resp = PlaceResponse.model_validate(raw)
-    if resp.replayed:
-        log.warning(
-            "bridge replayed a recorded fill for %s - the first attempt DID land",
-            order.intent.symbol,
+        A process restart loses the key, and that is correct: after a restart
+        the reconciliation gate is closed and the desk must re-read positions()
+        before it sends anything at all.
+        """
+        key = new_id()
+        body = PlaceRequest(order=order.model_dump(mode="json"), idempotency_key=key).model_dump(
+            mode="json"
         )
-    return _to_fill(resp.fill)
+
+        try:
+            raw = await self._request("POST", "/place", body)
+        except BrokerUnavailableError:
+            # ONE retry, same key. Unreachable might mean the order landed.
+            log.warning("place() did not answer; retrying ONCE with the same key")
+            raw = await self._request("POST", "/place", body)
+
+        resp = PlaceResponse.model_validate(raw)
+        if resp.replayed:
+            log.warning(
+                "bridge replayed a recorded fill for %s - the first attempt DID land",
+                order.intent.symbol,
+            )
+        return _to_fill(resp.fill)
 
 
-async def flatten_all(self) -> list[Fill]:
-    resp = FlattenResponse.model_validate(await self._request("POST", "/flatten_all", {}))
-    return [_to_fill(f) for f in resp.fills]
+    async def flatten_all(self) -> list[Fill]:
+        resp = FlattenResponse.model_validate(await self._request("POST", "/flatten_all", {}))
+        return [_to_fill(f) for f in resp.fills]
 ```
 
 Add at module level:

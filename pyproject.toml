@@ -57,6 +57,13 @@ dev = [
 ]
 
 [tool.ruff]
+# Ruff formats Python fenced blocks inside markdown, and planning documents are
+# full of FRAGMENTS - a method shown without its class, a diff hunk, a snippet
+# to paste into an existing file. Formatting those as if each were a module
+# dedents methods to top level, which silently rewrites the instruction into
+# something wrong. It did exactly that to the MT5 plan before this exclusion.
+extend-exclude = ["docs/"]
+
 line-length = 100
 target-version = "py312"
 
