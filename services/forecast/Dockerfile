@@ -34,29 +34,49 @@ RUN apt-get update \
 
 # torch is NOT a workspace dependency (see services/forecast/pyproject.toml), so
 # it is installed here, into the same venv, from the CPU-only index.
-RUN /opt/venv/bin/pip install --no-cache-dir \
+#
+# `uv pip --python`, NOT `/opt/venv/bin/pip`. `uv sync` does not put pip inside
+# the environment it creates, so /opt/venv/bin/pip never existed and every one
+# of these lines exited 127. This image had never been built even once - the
+# first evidence was `docker compose up` failing on a Dockerfile nobody had
+# successfully run.
+RUN uv pip install --python /opt/venv/bin/python --no-cache \
         --index-url https://download.pytorch.org/whl/cpu torch \
- && /opt/venv/bin/pip install --no-cache-dir \
+ && uv pip install --python /opt/venv/bin/python --no-cache \
         pandas numpy huggingface_hub safetensors einops
 
-# The Kronos package itself. NO `|| true` here: a build that half-succeeds
-# produces an image which starts, reports healthy, and then refuses every
-# forecast at runtime. Failing the build is the cheaper failure.
-ARG KRONOS_REF=master
-RUN /opt/venv/bin/pip install --no-cache-dir --no-deps \
-        "git+https://github.com/shiyu-coder/Kronos@${KRONOS_REF}"
+# Kronos itself. CLONED, NOT pip-INSTALLED: the repo ships no pyproject.toml
+# and no setup.py, so `pip install git+...` fails outright with "does not
+# appear to be a Python project". It is a research repo whose `model/` package
+# is imported by putting the checkout on sys.path, which is what PYTHONPATH
+# below does.
+#
+# PINNED TO A COMMIT, not master. A research repo's default branch changes
+# under you, and a forecaster that silently swapped model code between two
+# builds of the same tag is a source of unexplained behaviour change in the
+# one component whose output the desk trusts.
+ARG KRONOS_REF=67b630e67f6a18c9e9be918d9b4337c960db1e9a
+RUN git clone --filter=blob:none https://github.com/shiyu-coder/Kronos.git /opt/kronos \
+ && git -C /opt/kronos checkout --quiet "${KRONOS_REF}" \
+ && rm -rf /opt/kronos/.git /opt/kronos/figures /opt/kronos/webui
 
-# Prove the adapter can actually reach its dependency, at BUILD time. Without
-# this the first evidence of a broken install is a stale desk in production.
+# Prove the adapter can actually reach its dependency, at BUILD time. NO
+# `|| true`: a build that half-succeeds produces an image which starts,
+# reports healthy, and then refuses every forecast at runtime.
+ENV PYTHONPATH=/opt/kronos
 RUN /opt/venv/bin/python -c "import torch, pandas; from model import KronosPredictor; print('kronos import ok')"
 
 # ─────────────────────────────────────────────────────────────────────────────
 FROM python:3.12-slim
 
-# git and the apt lists stay in the builder; the runtime image carries only the
-# finished venv.
+# git and the apt lists stay in the builder; the runtime image carries the
+# finished venv and the Kronos checkout it imports from. The checkout is NOT
+# inside the venv - it is a plain source tree reached through PYTHONPATH - so
+# copying only /opt/venv leaves an image that starts and cannot forecast.
 COPY --from=builder /opt/venv /opt/venv
+COPY --from=builder /opt/kronos /opt/kronos
 ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH=/opt/kronos \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     # Keep torch to one thread. The box is small and the forecast loop is

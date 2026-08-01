@@ -8,6 +8,8 @@ applied - because a web page is a photograph of a moment that has passed.
 
 from __future__ import annotations
 
+import math
+import statistics
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -27,9 +29,10 @@ from danos_desk.promotion import (
     CROSSING_INTO_REAL_MONEY,
     PromotionCriteria,
     PromotionEvidence,
+    criteria_for,
 )
 from danos_desk.reconcile import DeskBelief, ReconciliationGate, reconcile
-from danos_runner.control import ControlLoop
+from danos_runner.control import MIN_DAYS_FOR_SHARPE, ControlLoop, _sharpe
 
 T0 = datetime(2026, 8, 1, 12, 0, tzinfo=UTC)
 
@@ -72,17 +75,32 @@ class FakeDrain:
 
 
 def clean_evidence(mode: ExecutionMode) -> PromotionEvidence:
-    """Evidence that passes every default criterion."""
+    """Evidence that clears the gate FOR THIS TRANSITION.
+
+    Derived from `criteria_for(mode)`, not hardcoded. The gates differ per
+    step now - 200 trades over 30 clean days plus a Sharpe and a slippage
+    median out of demo - and a fixed set of numbers would silently stop being
+    "clean" the moment a gate tightened, leaving these tests asserting that a
+    promotion succeeds while actually proving it was refused.
+    """
+    gate = criteria_for(mode)
     return PromotionEvidence(
         mode=mode,
-        days_observed=30,
-        clean_days=30,
-        trades=120,
+        days_observed=gate.required_clean_days + 5,
+        clean_days=gate.required_clean_days,
+        trades=gate.min_trades,
+        signals=gate.min_trades,
         demotions=0,
         kill_switches=0,
         staleness_events=0,
         net_pnl=Decimal(500),
-        max_drawdown_pct=2.0,
+        max_drawdown_pct=gate.max_drawdown_pct / 4,
+        sharpe=None if gate.min_sharpe is None else gate.min_sharpe + 0.5,
+        median_slippage_bps=(
+            None
+            if gate.max_median_slippage_bps is None
+            else gate.max_median_slippage_bps / 2
+        ),
     )
 
 
@@ -527,3 +545,137 @@ class TestCriteriaAreNotWidenedByTheCaller:
 
         assert desk.runtime.mode is ExecutionMode.DEMO
         assert drain.completed[0][1] is False
+
+
+class TestTheLoopUsesThePerTransitionGate:
+    async def test_the_paper_gate_does_not_open_the_demo_step(
+        self, tmp_path: Path
+    ) -> None:
+        """Regression on a live bug: ControlLoop defaulted `_criteria` to a
+        flat PromotionCriteria(), which overrode the per-transition table for
+        every command. The demo -> micro_live gate quietly became the paper
+        gate - looser drawdown, no slippage requirement, a third of the days -
+        on the one step that reaches a bank account."""
+        desk = await build_desk(tmp_path, mode=ExecutionMode.DEMO)
+        drain = FakeDrain(
+            queue=[
+                command(
+                    ControlAction.PROMOTE,
+                    target_mode=ExecutionMode.MICRO_LIVE,
+                    acknowledged=(CROSSING_INTO_REAL_MONEY,),
+                )
+            ]
+        )
+        # Clears PAPER's gate (10 days, 200 trades, DD<=10, no slippage bar)
+        # and fails DEMO's (30 days, slippage required).
+        drain.evidence_value = clean_evidence(ExecutionMode.PAPER)
+        drain.evidence_value = PromotionEvidence(
+            mode=ExecutionMode.DEMO,
+            days_observed=12,
+            clean_days=10,
+            trades=200,
+            demotions=0,
+            kill_switches=0,
+            staleness_events=0,
+            net_pnl=Decimal(500),
+            max_drawdown_pct=9.0,
+            sharpe=1.5,
+            median_slippage_bps=None,
+        )
+        await ControlLoop(desk, drain).drain_once()
+
+        assert desk.runtime.mode is ExecutionMode.DEMO
+        assert drain.completed[0][1] is False
+
+    async def test_an_explicit_criteria_still_overrides(self, tmp_path: Path) -> None:
+        """The table is the default, not a cage - a test or a deliberately
+        stricter deployment can still pass its own."""
+        desk = await build_desk(tmp_path, mode=ExecutionMode.PAPER)
+        drain = FakeDrain(
+            queue=[command(ControlAction.PROMOTE, target_mode=ExecutionMode.DEMO)]
+        )
+        drain.evidence_value = clean_evidence(ExecutionMode.PAPER)
+        strict = ControlLoop(desk, drain, criteria=PromotionCriteria(required_clean_days=999))
+        await strict.drain_once()
+
+        assert desk.runtime.mode is ExecutionMode.PAPER
+        assert drain.completed[0][1] is False
+
+
+class TestSharpeRefusesToGuess:
+    """`_sharpe` had no direct test, and a mutation returning 0.0 instead of
+    None survived the whole suite.
+
+    It survives the GATE because 0.0 fails any min_sharpe anyway. It does not
+    survive contact with an operator: the value is published into
+    desk_assessment and rendered on the admin page, where "Sharpe 0.00" reads
+    as "measured, and there is no edge" when the truth is "three days of
+    history, nothing measured at all". Those lead to opposite decisions.
+    """
+
+    def test_no_returns_at_all_is_none(self) -> None:
+        assert _sharpe(None) is None
+        assert _sharpe([]) is None
+
+    def test_too_few_days_is_none_not_zero(self) -> None:
+        """NOT 0.0. A standard deviation over four days is an accident of
+        which four days you looked at."""
+        assert _sharpe([0.01] * 4) is None
+
+    def test_the_threshold_is_where_it_says_it_is(self) -> None:
+        assert _sharpe([0.01, -0.005] * (MIN_DAYS_FOR_SHARPE // 2 - 1)) is None
+        enough = [0.01, -0.005] * MIN_DAYS_FOR_SHARPE
+        assert _sharpe(enough) is not None
+
+    def test_a_flat_account_is_none_not_infinity(self) -> None:
+        """Zero variance means nothing moved. Dividing by it would produce an
+        infinite Sharpe on the most obviously un-promotable desk there is."""
+        assert _sharpe([0.0] * 30) is None
+
+    def test_it_annualises(self) -> None:
+        """A daily Sharpe compared against a threshold written for an
+        annualised one is off by a factor of ~16."""
+        daily = [0.01, 0.02, 0.005, -0.004] * 10
+        mean = statistics.fmean(daily)
+        expected = (mean / statistics.stdev(daily)) * math.sqrt(252)
+        assert _sharpe(daily) == pytest.approx(expected)
+
+    def test_a_losing_desk_gets_a_negative_sharpe(self) -> None:
+        result = _sharpe([-0.01, -0.02, -0.005, -0.004] * 10)
+        assert result is not None
+        assert result < 0
+
+    def test_nulls_inside_the_series_are_skipped_not_treated_as_zero(self) -> None:
+        """A day with no equity samples is a gap, not a flat day. Coercing it
+        to 0.0 would understate the volatility and overstate the Sharpe."""
+        with_gaps = [0.01, None, 0.02, None] * 15
+        clean = [0.01, 0.02] * 15
+        assert _sharpe(with_gaps) == pytest.approx(_sharpe(clean))  # type: ignore[arg-type]
+
+    async def test_the_published_evidence_carries_every_gated_field(
+        self, tmp_path: Path
+    ) -> None:
+        """A field the gate checks and the page cannot show is a criterion the
+        operator argues with. Shadow is gated on SIGNALS; demo on Sharpe and
+        median slippage. All three were missing from the published JSON while
+        the gate was already using them."""
+        desk = await build_desk(tmp_path, mode=ExecutionMode.DEMO)
+        drain = FakeDrain()
+        drain.evidence_value = clean_evidence(ExecutionMode.DEMO)
+        await ControlLoop(desk, drain, clock=lambda: T0).maybe_assess()
+
+        evidence = drain.published[0]["evidence"]
+        assert isinstance(evidence, dict)
+        for gated in ("signals", "sharpe", "median_slippage_bps", "trades", "clean_days"):
+            assert gated in evidence, gated
+
+    async def test_an_unmeasured_sharpe_is_published_as_null_not_zero(
+        self, tmp_path: Path
+    ) -> None:
+        desk = await build_desk(tmp_path, mode=ExecutionMode.SHADOW)
+        drain = FakeDrain()
+        await ControlLoop(desk, drain, clock=lambda: T0).maybe_assess()
+
+        evidence = drain.published[0]["evidence"]
+        assert isinstance(evidence, dict)
+        assert evidence["sharpe"] is None

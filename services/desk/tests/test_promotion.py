@@ -18,21 +18,44 @@ from danos_desk.promotion import (
     PromotionRefused,
     assess,
     confirm_promotion,
+    criteria_for,
     next_mode,
 )
 
 
 def passing(**over: object) -> PromotionEvidence:
+    """Evidence that clears the gate FOR ITS OWN MODE.
+
+    Derived from `criteria_for(mode)` rather than hardcoded, because the gates
+    differ per transition now: 100 signals over 7 days out of shadow, 200
+    trades over 30 days and 3bps of slippage out of demo. A fixed set of
+    numbers would silently stop being "passing" the moment a gate tightened,
+    and every test asserting `ready` would start proving the opposite of what
+    it says.
+    """
+    mode = over.get("mode", ExecutionMode.PAPER)
+    assert isinstance(mode, ExecutionMode)
+    # LIVE is the ceiling and deliberately has no gate - `assess` returns
+    # to_mode=None before ever consulting one. Any numbers will do here.
+    gate = criteria_for(mode) if next_mode(mode) is not None else PromotionCriteria()
+
     base: dict[str, object] = {
-        "mode": ExecutionMode.PAPER,
-        "days_observed": 12,
-        "clean_days": 10,
-        "trades": 40,
+        "mode": mode,
+        "days_observed": gate.required_clean_days + 2,
+        "clean_days": gate.required_clean_days,
+        "trades": gate.min_trades,
+        "signals": gate.min_trades,
         "demotions": 0,
         "kill_switches": 0,
         "staleness_events": 0,
         "net_pnl": Decimal(250),
-        "max_drawdown_pct": 4.0,
+        "max_drawdown_pct": gate.max_drawdown_pct / 2,
+        "sharpe": None if gate.min_sharpe is None else gate.min_sharpe + 0.5,
+        "median_slippage_bps": (
+            None
+            if gate.max_median_slippage_bps is None
+            else gate.max_median_slippage_bps / 2
+        ),
     }
     base.update(over)
     return PromotionEvidence(**base)  # type: ignore[arg-type]
@@ -186,3 +209,87 @@ class TestEvidenceValidation:
             PromotionCriteria(required_clean_days=0)
         with pytest.raises(ValueError, match="min_trades"):
             PromotionCriteria(min_trades=0)
+
+
+class TestTheGateDiffersPerTransition:
+    """PRD §499. One flat gate applied to every step is wrong in both
+    directions at once: impossible for shadow, which places no orders, and far
+    too loose for demo, which is the step that reaches a bank account."""
+
+    def test_shadow_is_judged_on_signals_not_trades(self) -> None:
+        """A shadow desk places NO orders. Counting trades there is a gate
+        that can never open however well it performs - the same shape of bug
+        as filing the real-money crossing under `unmet`."""
+        evidence = passing(mode=ExecutionMode.SHADOW, trades=0, signals=120)
+        assert assess(evidence).ready is True
+
+    def test_shadow_with_too_few_signals_is_refused(self) -> None:
+        result = assess(passing(mode=ExecutionMode.SHADOW, trades=0, signals=40))
+        assert not result.ready
+        assert any("signals" in u for u in result.unmet)
+
+    def test_demo_needs_far_more_than_paper(self) -> None:
+        """200 trades over 30 clean days out of demo, against 200 over 10 out
+        of paper. The step into real money is not procedurally identical."""
+        assert criteria_for(ExecutionMode.DEMO).required_clean_days == 30
+        assert criteria_for(ExecutionMode.DEMO).min_trades == 200
+        assert criteria_for(ExecutionMode.DEMO).max_drawdown_pct == 8.0
+
+    def test_the_demo_drawdown_ceiling_is_tighter_than_papers(self) -> None:
+        assert (
+            criteria_for(ExecutionMode.DEMO).max_drawdown_pct
+            < criteria_for(ExecutionMode.PAPER).max_drawdown_pct
+        )
+
+    def test_micro_live_allows_slippage_15x_the_demo_baseline(self) -> None:
+        demo = criteria_for(ExecutionMode.DEMO).max_median_slippage_bps
+        live = criteria_for(ExecutionMode.MICRO_LIVE).max_median_slippage_bps
+        assert demo is not None and live is not None
+        assert live == pytest.approx(demo * 1.5)
+
+    def test_evidence_that_would_have_passed_the_old_flat_gate_is_refused(self) -> None:
+        """30 trades over 10 clean days cleared the single gate this file used
+        to have. Against the demo gate it is nowhere near - and that gate was
+        the one guarding real money."""
+        result = assess(
+            passing(mode=ExecutionMode.DEMO, trades=30, clean_days=10, days_observed=12)
+        )
+        assert not result.ready
+
+
+class TestUnmeasuredIsNotSatisfied:
+    """The single most dangerous shape in this file.
+
+    `if evidence.sharpe is not None and evidence.sharpe < min` reads as caution
+    and does the opposite: a Sharpe nobody computed skips the check and the
+    gate opens on evidence that does not exist.
+    """
+
+    def test_a_required_sharpe_that_was_never_measured_is_unmet(self) -> None:
+        result = assess(passing(mode=ExecutionMode.DEMO, sharpe=None))
+        assert not result.ready
+        assert any("has not been measured" in u for u in result.unmet)
+
+    def test_a_required_slippage_that_was_never_measured_is_unmet(self) -> None:
+        result = assess(passing(mode=ExecutionMode.DEMO, median_slippage_bps=None))
+        assert not result.ready
+        assert any("median slippage is required" in u for u in result.unmet)
+
+    def test_a_criterion_set_to_None_is_genuinely_not_checked(self) -> None:
+        """'We do not require a Sharpe here' and 'we require one and have not
+        computed it' produce the same None on the evidence side and must give
+        opposite answers."""
+        gate = PromotionCriteria(min_sharpe=None, max_median_slippage_bps=None)
+        result = assess(passing(sharpe=None, median_slippage_bps=None), gate)
+        assert result.ready is True
+
+    def test_a_measured_sharpe_below_the_bar_is_unmet(self) -> None:
+        result = assess(passing(mode=ExecutionMode.DEMO, sharpe=0.4))
+        assert not result.ready
+        assert any("0.40 is below" in u for u in result.unmet)
+
+    def test_slippage_over_the_bar_names_the_cost(self) -> None:
+        """The venue taking more than the edge assumed is the failure this
+        criterion exists for, and the message should say so."""
+        result = assess(passing(mode=ExecutionMode.DEMO, median_slippage_bps=9.0))
+        assert any("more than the edge assumed" in u for u in result.unmet)

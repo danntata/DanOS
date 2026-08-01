@@ -21,6 +21,8 @@ the failure to the caller.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import os
 from collections.abc import AsyncIterator
@@ -57,7 +59,22 @@ def create_app(service: ForecastService | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if resolved["service"] is None:
             resolved["service"] = await _build_from_env()
-        yield
+
+        # WARM IN THE BACKGROUND, and let /health answer while it happens.
+        #
+        # Not inline: the load is a multi-minute download on a cold volume and
+        # blocking startup here would make the container look dead rather than
+        # warming. Not lazy either - that was the deadlock. /ready stays 503
+        # until this finishes, which is exactly what /ready is for.
+        svc = resolved["service"]
+        assert svc is not None
+        warming = asyncio.create_task(_warm(svc), name="warm-forecaster")
+        try:
+            yield
+        finally:
+            warming.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await warming
 
     app = FastAPI(title="DanOS forecast", version="0.1.0", lifespan=lifespan)
 
@@ -114,6 +131,22 @@ def create_app(service: ForecastService | None = None) -> FastAPI:
         return {"status": "ready"}
 
     return app
+
+
+async def _warm(service: ForecastService) -> None:
+    """Load the model, and SAY SO EITHER WAY.
+
+    A failure here must be loud. The container keeps answering /health, so
+    without this log the only symptom is a /ready that stays 503 forever with
+    no stated reason - which is how a wrong model id turns into an afternoon.
+    """
+    try:
+        log.info("warming the forecaster; /ready stays 503 until this finishes")
+        await service.warm()
+    except Exception:
+        log.exception("FORECASTER FAILED TO LOAD - /ready will stay 503")
+        return
+    log.info("forecaster loaded; /ready will now answer 200")
 
 
 async def _build_from_env() -> ForecastService:

@@ -108,11 +108,22 @@ class SecretStore:
         would leave the sealed store group- or world-readable. Encryption still
         protects the contents, but a readable store leaks which keys exist and
         when they changed, so this fails closed instead.
+
+        OSError, NOT PermissionError. A READ-ONLY MOUNT raises EROFS, which is
+        an OSError and not a PermissionError, so it sailed past this handler
+        and crashed the process at import. Every consumer that mounts the vault
+        `:ro` - which is every consumer that only reads secrets, and is the
+        RIGHT way to mount it - could not start at all. The runner crash-looped
+        on `Read-only file system: '/data/vault'`.
+
+        A read-only mount is a stronger guarantee than a chmod, not a weaker
+        one: nothing in the container can loosen the mode however it is set.
+        So the verification path below is exactly the right response to it.
         """
         try:
             os.chmod(self._dir, 0o700)
             return
-        except PermissionError:
+        except OSError:
             pass
 
         mode = self._dir.stat().st_mode

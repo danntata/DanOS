@@ -34,6 +34,7 @@ rather than the first.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import statistics
@@ -137,6 +138,11 @@ class FakeForecaster:
     async def ready(self) -> bool:
         return self.is_ready
 
+    async def warm(self) -> None:
+        """Nothing to load. Present so the composition root has ONE code path
+        and does not have to ask which forecaster it is holding."""
+        return
+
     async def forecast(
         self, symbol: str, candles: list[Candle], *, horizon_bars: int, sample_count: int
     ) -> Forecast:
@@ -233,6 +239,23 @@ class KronosForecaster:
 
     async def ready(self) -> bool:
         return self._predictor is not None
+
+    async def warm(self) -> None:
+        """Load the model NOW, off the event loop.
+
+        THIS EXISTS TO BREAK A DEADLOCK. `ready()` is true only once
+        `_ensure_loaded` has run, `_ensure_loaded` only ran on a forecast
+        request, and compose will not route a request until /ready answers
+        200. The container could therefore never become ready, and the log
+        line below claimed "once, at startup" while nothing called it at
+        startup - the comment described the intent and the code did not.
+
+        `to_thread` because the load is a synchronous download plus a CPU-bound
+        deserialise. Running it inline would block the event loop for minutes,
+        so /health would time out too and the container would look dead rather
+        than warming.
+        """
+        await asyncio.to_thread(self._ensure_loaded)
 
     def _ensure_loaded(self) -> None:
         """Load once. Never per request."""

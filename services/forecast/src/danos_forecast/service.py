@@ -110,6 +110,14 @@ class ForecastService:
         # distinguishable at a glance.
         self._last_good: dict[str, datetime] = {}
 
+    async def warm(self) -> None:
+        """Load the model, so `forecaster_ready()` can become true.
+
+        Delegated rather than reached into: the service owns the forecaster and
+        the HTTP layer should not know which implementation it holds.
+        """
+        await self._forecaster.warm()
+
     async def forecaster_ready(self) -> bool:
         """Whether the model is loaded and a forecast would actually run.
 

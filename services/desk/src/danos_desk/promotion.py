@@ -34,7 +34,7 @@ from decimal import Decimal
 
 from danos_contracts import ExecutionMode
 
-# The PRD's proving clock. Ten CLEAN trading days, not ten calendar days.
+# The PRD's proving clock. CLEAN trading days, not calendar days.
 DEFAULT_REQUIRED_CLEAN_DAYS = 10
 
 # Below this, a win rate cannot distinguish an edge from a coin flip, and
@@ -49,6 +49,12 @@ class PromotionCriteria:
     Deliberately conservative, and deliberately explicit: a criteria object
     that can be constructed from environment variables would let a typo widen
     the gate between demo and real money.
+
+    A CRITERION SET TO None IS NOT CHECKED. A criterion set to a number and
+    NOT MEASURED is UNMET - see `assess`. Those two must never collapse into
+    each other: "we do not require a Sharpe here" and "we require one and have
+    not computed it" produce the same `None` on the evidence side and opposite
+    answers about whether real money is at stake.
     """
 
     required_clean_days: int = DEFAULT_REQUIRED_CLEAN_DAYS
@@ -56,6 +62,12 @@ class PromotionCriteria:
     max_demotions: int = 0
     max_drawdown_pct: float = 10.0
     require_positive_expectancy: bool = True
+    min_sharpe: float | None = None
+    max_median_slippage_bps: float | None = None
+    # Shadow places no orders, so counting trades there is a gate that can
+    # never open - the same shape of bug as filing the real-money crossing
+    # under `unmet`. Shadow is judged on SIGNALS.
+    counts_signals: bool = False
 
     def __post_init__(self) -> None:
         if self.required_clean_days < 1:
@@ -64,6 +76,60 @@ class PromotionCriteria:
         if self.min_trades < 1:
             msg = "min_trades must be at least 1"
             raise ValueError(msg)
+
+
+# PRD §499, one gate per transition. A single flat gate applied to every step
+# is wrong in both directions at once: far too strict for shadow -> paper,
+# which places no orders at all, and far too loose for demo -> micro_live,
+# which is the step that reaches a bank account.
+CRITERIA_BY_MODE: dict[ExecutionMode, PromotionCriteria] = {
+    # ≥100 signals, 7 days continuous uptime, zero unhandled exceptions.
+    ExecutionMode.SHADOW: PromotionCriteria(
+        required_clean_days=7,
+        min_trades=100,
+        counts_signals=True,
+        # Shadow takes no positions, so it has no drawdown and no expectancy.
+        # Requiring either would be requiring evidence the mode cannot produce.
+        max_drawdown_pct=100.0,
+        require_positive_expectancy=False,
+    ),
+    # ≥200 simulated trades, Sharpe ≥ 1.0, max DD ≤ 10%, expectancy > 0.
+    ExecutionMode.PAPER: PromotionCriteria(
+        required_clean_days=10,
+        min_trades=200,
+        min_sharpe=1.0,
+        max_drawdown_pct=10.0,
+    ),
+    # ≥200 demo trades over ≥30 days, Sharpe ≥ 1.0, max DD ≤ 8%,
+    # median slippage ≤ 3 bps. THE STEP THAT REACHES REAL MONEY.
+    ExecutionMode.DEMO: PromotionCriteria(
+        required_clean_days=30,
+        min_trades=200,
+        min_sharpe=1.0,
+        max_drawdown_pct=8.0,
+        max_median_slippage_bps=3.0,
+    ),
+    # ≥100 live trades, Sharpe ≥ 0.8, max DD ≤ 8%, slippage ≤ 1.5× the demo
+    # baseline of 3 bps.
+    ExecutionMode.MICRO_LIVE: PromotionCriteria(
+        required_clean_days=30,
+        min_trades=100,
+        min_sharpe=0.8,
+        max_drawdown_pct=8.0,
+        max_median_slippage_bps=4.5,
+    ),
+}
+
+
+def criteria_for(mode: ExecutionMode) -> PromotionCriteria:
+    """The gate OUT of `mode`.
+
+    KeyError is impossible for a real transition: LIVE is the ceiling and
+    `assess` returns before reaching here. A default would be worse than a
+    crash - it would silently apply the loosest gate in the file to a mode
+    somebody added later.
+    """
+    return CRITERIA_BY_MODE[mode]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +150,12 @@ class PromotionEvidence:
     staleness_events: int
     net_pnl: Decimal
     max_drawdown_pct: float
+    # Signals reaching a decision. The only volume shadow produces.
+    signals: int = 0
+    # None means NOT MEASURED, never "fine". If a criterion asks for one of
+    # these and it is None, the criterion is UNMET.
+    sharpe: float | None = None
+    median_slippage_bps: float | None = None
 
     def __post_init__(self) -> None:
         if self.clean_days > self.days_observed:
@@ -175,10 +247,14 @@ def assess(
     the first failure would tell an operator to fix one thing, wait ten days,
     and discover the next one.
     """
-    criteria = criteria or PromotionCriteria()
     target = next_mode(evidence.mode)
     if target is None:
         return PromotionAssessment(from_mode=evidence.mode, to_mode=None)
+
+    # The gate for THIS transition, not one flat gate for all of them. An
+    # explicit `criteria` still wins, so a test can tighten or loosen a single
+    # step without editing the table.
+    criteria = criteria or criteria_for(evidence.mode)
 
     unmet: list[str] = []
 
@@ -189,9 +265,13 @@ def assess(
             f"switch or staleness event is not clean)"
         )
 
-    if evidence.trades < criteria.min_trades:
+    # Shadow places no orders, so it is judged on signals. Counting trades
+    # there would be a gate that can never open however well it performed.
+    volume = evidence.signals if criteria.counts_signals else evidence.trades
+    noun = "signals" if criteria.counts_signals else "trades"
+    if volume < criteria.min_trades:
         unmet.append(
-            f"{evidence.trades} trades of {criteria.min_trades} - below this a "
+            f"{volume} {noun} of {criteria.min_trades} - below this a "
             f"win rate cannot be told from a coin flip"
         )
 
@@ -212,6 +292,37 @@ def assess(
 
     if criteria.require_positive_expectancy and evidence.net_pnl <= 0:
         unmet.append(f"net PnL {evidence.net_pnl:+} is not positive")
+
+    # A REQUIRED CRITERION WE HAVE NOT MEASURED IS UNMET, NOT SATISFIED.
+    #
+    # The natural way to write these is `if evidence.sharpe is not None and
+    # evidence.sharpe < criteria.min_sharpe`, which reads as caution and does
+    # the opposite: a Sharpe that was never computed skips the check entirely
+    # and the gate opens on evidence nobody produced. That is the same failure
+    # as a healthcheck that passes because the probe did not run.
+    if criteria.min_sharpe is not None:
+        if evidence.sharpe is None:
+            unmet.append(
+                f"Sharpe is required (>= {criteria.min_sharpe:.1f}) and has not been "
+                f"measured - not measured is not the same as met"
+            )
+        elif evidence.sharpe < criteria.min_sharpe:
+            unmet.append(
+                f"Sharpe {evidence.sharpe:.2f} is below {criteria.min_sharpe:.1f}"
+            )
+
+    if criteria.max_median_slippage_bps is not None:
+        if evidence.median_slippage_bps is None:
+            unmet.append(
+                f"median slippage is required (<= {criteria.max_median_slippage_bps:.1f} "
+                f"bps) and has not been measured"
+            )
+        elif evidence.median_slippage_bps > criteria.max_median_slippage_bps:
+            unmet.append(
+                f"median slippage {evidence.median_slippage_bps:.1f} bps exceeds "
+                f"{criteria.max_median_slippage_bps:.1f} bps - the venue is taking "
+                f"more than the edge assumed"
+            )
 
     # Real money is a different question from more of the same. Crossing into
     # micro_live is where a mistake stops being theoretical - so it is an

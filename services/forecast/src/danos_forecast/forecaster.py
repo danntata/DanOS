@@ -146,3 +146,14 @@ class Forecaster(Protocol):
     ) -> Forecast: ...  # pragma: no cover - protocol
 
     async def ready(self) -> bool: ...  # pragma: no cover - protocol
+
+    async def warm(self) -> None:  # pragma: no cover - protocol
+        """Load whatever `ready()` reports on, and return when it is loaded.
+
+        ON THE PROTOCOL, not just the Kronos adapter, because the composition
+        root must not have to ask which implementation it is holding. Without
+        it, readiness was reachable only by serving a request - and compose
+        will not route a request until readiness reports 200, so the container
+        could never start at all.
+        """
+        ...

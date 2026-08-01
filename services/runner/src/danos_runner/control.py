@@ -35,7 +35,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable
+import math
+import statistics
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -89,7 +91,12 @@ class ControlLoop:
     ) -> None:
         self._desk = desk
         self._drain = drain
-        self._criteria = criteria or PromotionCriteria()
+        # None, NOT PromotionCriteria(). `assess` reads None as "use the gate
+        # for this transition" and anything else as an override. Defaulting to
+        # a flat criteria object here would apply one gate to every step and
+        # make the per-transition table in promotion.py dead code - the demo ->
+        # micro_live gate would quietly become the paper gate.
+        self._criteria = criteria
         self._drain_seconds = drain_seconds
         self._assess_seconds = assess_seconds
         self._sleep = sleeper or asyncio.sleep
@@ -260,12 +267,56 @@ class ControlRefusal(RuntimeError):  # noqa: N818 - a refusal, not an error
     """A risk-direction command that did not survive re-validation."""
 
 
+# Below this many daily returns a standard deviation is not a measurement, it
+# is an accident of which two days you happened to look at. The gate treats an
+# unmeasured Sharpe as UNMET, so returning None here is strictly safer than
+# returning a confident number computed from four days.
+MIN_DAYS_FOR_SHARPE = 20
+
+# Trading days per year, for annualising a daily Sharpe. 252 is the convention;
+# FX is closer to 260 but the difference is under 2% and using the number
+# everyone else uses makes the figure comparable to a published one.
+TRADING_DAYS = 252
+
+
+def _sharpe(daily_returns: Sequence[float] | None) -> float | None:
+    """Annualised Sharpe from daily returns, or None if it cannot be computed.
+
+    NONE, NEVER 0.0. A Sharpe of zero is a claim that the strategy has no
+    edge; None is the absence of a claim, and the promotion gate treats a
+    required-but-unmeasured criterion as unmet. Collapsing the two would let a
+    desk with four days of history sail past a criterion meant to need thirty.
+    """
+    if daily_returns is None:
+        return None
+    values = [float(r) for r in daily_returns if r is not None]
+    if len(values) < MIN_DAYS_FOR_SHARPE:
+        return None
+
+    mean = statistics.fmean(values)
+    stdev = statistics.stdev(values)
+    if stdev == 0:
+        # Zero variance over twenty days means nothing moved - a flat account,
+        # not an infinite Sharpe. Refusing to divide is the honest answer.
+        return None
+    return (mean / stdev) * math.sqrt(TRADING_DAYS)
+
+
 def _evidence_json(evidence: PromotionEvidence) -> dict[str, Any]:
     return {
         "mode": evidence.mode.value,
         "days_observed": evidence.days_observed,
         "clean_days": evidence.clean_days,
         "trades": evidence.trades,
+        # The volume shadow is judged on. Without it the operator reads "1
+        # clean day of 7" and cannot see the criterion that actually gates the
+        # step they are looking at.
+        "signals": evidence.signals,
+        # null, not 0.0. The gate treats a required-but-unmeasured criterion as
+        # UNMET, and the page has to be able to say "not measured" rather than
+        # render a confident zero next to a promote button.
+        "sharpe": evidence.sharpe,
+        "median_slippage_bps": evidence.median_slippage_bps,
         "demotions": evidence.demotions,
         "kill_switches": evidence.kill_switches,
         "staleness_events": evidence.staleness_events,
@@ -362,9 +413,28 @@ class PostgresControl:
               (SELECT count(DISTINCT date_trunc('day', ts)) FROM events
                  WHERE ts >= $1
                    AND event IN ('desk.kill.v1', 'market.stale.v1'))      AS dirty_days,
+              (SELECT count(*) FROM events
+                 WHERE ts >= $1 AND event = 'consensus.score.v1')          AS signals,
               COALESCE((SELECT max(drawdown_pct) FROM equity WHERE ts >= $1), 0.0) AS max_dd,
               COALESCE((SELECT last(balance, ts) - first(balance, ts)
-                          FROM equity WHERE ts >= $1), 0) AS net_pnl
+                          FROM equity WHERE ts >= $1), 0) AS net_pnl,
+
+              -- Median, NOT mean. One catastrophic fill drags a mean past the
+              -- gate and describes a venue nobody actually traded with; the
+              -- median says what a typical fill costs. `worst` is on the desk
+              -- page for the tail.
+              (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY slippage_bps)
+                 FROM fills WHERE ts >= $1 AND mode = $2)                   AS med_slip,
+
+              -- Daily returns for the Sharpe. NULL when there are too few
+              -- days to have a standard deviation at all - which the gate
+              -- then reads as "not measured", not as "fine".
+              (SELECT array_agg(r ORDER BY d) FROM (
+                 SELECT date_trunc('day', ts) AS d,
+                        (last(balance, ts) - first(balance, ts))
+                          / NULLIF(first(balance, ts), 0) AS r
+                 FROM equity WHERE ts >= $1 GROUP BY 1
+               ) daily)                                                     AS daily_returns
             """,
             since,
             mode.value,
@@ -379,11 +449,21 @@ class PostgresControl:
             days_observed=days,
             clean_days=max(0, days - dirty),
             trades=int(row["trades"]),
+            signals=int(row["signals"]),
             demotions=demotions,
             kill_switches=int(row["kill_switches"]),
             staleness_events=int(row["staleness"]),
             net_pnl=Decimal(str(row["net_pnl"])),
             max_drawdown_pct=float(row["max_dd"]),
+            # None all the way through when it could not be computed. The gate
+            # treats a required-but-unmeasured criterion as UNMET, so a quiet
+            # 0.0 here would be the difference between "we have no evidence"
+            # and "the evidence is bad" - and only one of those is safe to
+            # render next to a promote button.
+            sharpe=_sharpe(row["daily_returns"]),
+            median_slippage_bps=(
+                None if row["med_slip"] is None else float(row["med_slip"])
+            ),
         )
 
     async def publish_assessment(

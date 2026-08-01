@@ -7,6 +7,7 @@ a code reading.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 from pathlib import Path
@@ -441,3 +442,56 @@ class TestTheVaultPage:
         root = [r for r in app.routes if getattr(r, "path", None) == "/"]
         assert root, "the vault page is not served at /"
         assert set(root[0].methods) <= {"GET", "HEAD"}  # type: ignore[attr-defined]
+
+
+class TestAReadOnlyMountIsUsable:
+    """The runner mounts the vault `:ro` because it only READS secrets - which
+    is the correct way to mount it. That crash-looped the runner.
+
+    `_enforce_store_permissions` caught only PermissionError. A read-only
+    filesystem raises EROFS, which is an OSError and NOT a PermissionError, so
+    it went straight past the handler whose own docstring promised to "VERIFY
+    it rather than assume it". Every read-only consumer died at construction.
+    """
+
+    def test_a_store_that_cannot_be_chmodded_still_opens(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store_dir = tmp_path / "vault"
+        store_dir.mkdir(mode=0o700)
+
+        def read_only(*_a: object, **_k: object) -> None:
+            raise OSError(errno.EROFS, "Read-only file system")
+
+        monkeypatch.setattr(os, "chmod", read_only)
+        # Must not raise. The mode is already 0700, so there is nothing to fix.
+        SecretStore(store_dir, b"k" * 32)
+
+    def test_a_read_only_store_that_is_TOO_OPEN_is_still_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Falling back to verification must not become falling back to
+        shrugging. A world-readable store leaks which keys exist and when they
+        changed, and on a read-only mount it cannot be fixed from in here."""
+        store_dir = tmp_path / "vault"
+        store_dir.mkdir(mode=0o755)
+
+        def read_only(*_a: object, **_k: object) -> None:
+            raise OSError(errno.EROFS, "Read-only file system")
+
+        monkeypatch.setattr(os, "chmod", read_only)
+        with pytest.raises(VaultLockedError, match="Refusing to start"):
+            SecretStore(store_dir, b"k" * 32)
+
+    def test_permission_denied_is_handled_the_same_way(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The original case this handler was written for still works."""
+        store_dir = tmp_path / "vault"
+        store_dir.mkdir(mode=0o700)
+
+        def not_owner(*_a: object, **_k: object) -> None:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        monkeypatch.setattr(os, "chmod", not_owner)
+        SecretStore(store_dir, b"k" * 32)
