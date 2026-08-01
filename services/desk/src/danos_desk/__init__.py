@@ -21,6 +21,15 @@ from danos_desk.notify import (
     TelegramNotifier,
     build_notifier,
 )
+from danos_desk.promotion import (
+    PromotionAssessment,
+    PromotionCriteria,
+    PromotionEvidence,
+    PromotionRefused,
+    assess,
+    confirm_promotion,
+    next_mode,
+)
 from danos_desk.reconcile import (
     DeskBelief,
     ReconciliationGate,
@@ -32,6 +41,13 @@ from danos_desk.service import CycleOutcome, DeskRuntime, DeskService
 __version__ = "0.1.0"
 
 __all__ = [
+    "next_mode",
+    "confirm_promotion",
+    "assess",
+    "PromotionRefused",
+    "PromotionEvidence",
+    "PromotionCriteria",
+    "PromotionAssessment",
     "build_notifier",
     "TelegramNotifier",
     "NullNotifier",
