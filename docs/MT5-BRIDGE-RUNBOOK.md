@@ -8,6 +8,37 @@ This document is what you do once. After this it starts unattended.
 
 ---
 
+## Before you start: this needs an x86_64 host
+
+**Not negotiable, and not a performance note.** Verified on Apple Silicon under
+Docker's emulation, 2026-08-01:
+
+| Step | ARM host under qemu |
+|---|---|
+| Xvfb, x11vnc, noVNC | works |
+| Wine prefix | works |
+| Windows Python 3.11 | works |
+| MetaTrader5 + rpyc + numpy import | works |
+| Wine GUI apps (winecfg, notepad) | works |
+| **MT5 terminal installer** | **crashes instantly** |
+
+`mt5setup.exe` is a genuine amd64 PE. It dies in Wine's exception dispatch:
+
+```
+err:seh:segv_handler Got unexpected trap 0
+err:seh:NtRaiseException Exception frame is not in stack limits
+```
+
+qemu-user's x86-64 emulation does not carry Wine's structured exception
+handling, so the installer crashes silently with no output. No flag, no
+patience and no retry changes it.
+
+Everything *before* that step succeeding is what makes this trap worth naming:
+a container that gets all the way to "starting MT5 terminal" looks like it is
+nearly there. It is not. Run the bridge on the x86_64 VPS.
+
+---
+
 ## Two moments, deliberately separated
 
 | | When | Why |

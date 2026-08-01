@@ -155,7 +155,39 @@ install_terminal() {
   log "installing MT5 terminal (silent)"
   wine /tmp/mt5setup.exe /auto >/dev/null 2>&1 || true
   sleep 30
-  [[ -f "${TERMINAL}" ]] || log "WARNING: terminal not found at the expected path; check noVNC"
+
+  if [[ -f "${TERMINAL}" ]]; then
+    return
+  fi
+
+  # THIS IS WHERE AN ARM HOST ACTUALLY STOPS, and it is worth being precise
+  # because everything BEFORE it succeeds and invites the wrong conclusion:
+  # Xvfb, the Wine prefix, Windows Python, MetaTrader5, rpyc, numpy, and even
+  # Wine GUI apps (winecfg, notepad) all run fine under emulation.
+  #
+  # mt5setup.exe is a genuine amd64 PE, and it dies in Wine's exception
+  # dispatch under qemu-user:
+  #
+  #   err:seh:segv_handler Got unexpected trap 0
+  #   err:seh:NtRaiseException Exception frame is not in stack limits
+  #
+  # qemu's x86-64 emulation does not carry Wine's SEH correctly, so anything
+  # that relies on structured exception handling crashes instantly and
+  # silently. No flag, no patience and no retry fixes it.
+  log "FAILED: the MT5 terminal did not install"
+  log ""
+  log "  If this host is ARM (Apple Silicon), that is the reason, and it is a"
+  log "  hard stop rather than something to wait out. Everything up to this"
+  log "  point works under emulation - the terminal installer specifically"
+  log "  crashes in Wine's exception dispatch under qemu."
+  log ""
+  log "  The bridge's supported target is an x86_64 host. Run it there."
+  log ""
+  # Exiting rather than starting RPyC. A bridge with no terminal answers its
+  # port, passes its healthcheck, and cannot trade - which is precisely the
+  # "everything is green and nothing works" state this codebase exists to
+  # refuse.
+  exit 1
 }
 
 start_terminal() {
