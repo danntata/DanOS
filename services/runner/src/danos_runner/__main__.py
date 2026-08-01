@@ -235,6 +235,7 @@ async def main() -> int:
 
     pipeline = Pipeline(
         data=data,
+        bus=bus,
         forecaster=HttpForecastClient(forecast_url),
         desk=desk,
         broker=broker,

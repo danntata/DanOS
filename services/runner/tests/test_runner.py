@@ -15,11 +15,12 @@ import pytest
 from danos_broker import ReplayBroker, ReplayCosts
 from danos_contracts import (
     AssetClass,
+    ConsensusOutcome,
     ExecutionMode,
     Mandate,
     SymbolRule,
 )
-from danos_contracts.events import KronosForecast
+from danos_contracts.events import ConsensusScore, KronosForecast
 from danos_data.ports import FakeBus, FakeStore
 from danos_data.providers import Candle, FakeProvider
 from danos_data.service import DataService, SymbolSpec
@@ -173,6 +174,7 @@ async def build(
     fc = client or StubForecastClient()
     pipeline = Pipeline(
         data=data,
+        bus=bus,
         forecaster=fc,
         desk=desk,
         broker=broker,
@@ -513,3 +515,55 @@ class TestBridgeStalenessReachesTheDesk:
 
         assert _bridge_staleness(NeverAnswered()) == 0.0
         assert _bridge_staleness(object()) == 0.0
+
+
+class TestEveryDecisionIsRecorded:
+    """consensus.score.v1 was defined in contracts, read by the shadow
+    promotion gate, read by the dashboard's decisions panel, named in the
+    desk's own header diagram - and written by nothing.
+
+    Three consumers of an event no producer produced. Shadow could never
+    promote (its gate counts these and the count was structurally zero), the
+    dashboard's decisions panel was permanently empty, and the audit trail had
+    a hole exactly where the reasoning between a forecast and a fill lives.
+    """
+
+    async def test_a_consensus_is_published(self, tmp_path: Path) -> None:
+        pipeline, bus, _, _ = await build(tmp_path)
+        await pipeline.tick(now=OPEN)
+
+        published = [s for s, _ in bus.published if s == ConsensusScore.EVENT]
+        assert published, "the decision stage published no consensus.score.v1"
+
+    async def test_a_VETOED_consensus_is_published_too(self, tmp_path: Path) -> None:
+        """Published from the pipeline rather than the desk because a
+        divergence veto never reaches the desk - and it is the decision most
+        worth having a record of. _submit's own comment claimed it was
+        'already recorded'."""
+        from danos_decision import ContraryCouncil
+
+        pipeline, bus, _, _ = await build(tmp_path)
+        pipeline._council = ContraryCouncil()  # noqa: SLF001
+        await pipeline.tick(now=OPEN)
+
+        scores = [
+            e.payload for s, e in bus.published if s == ConsensusScore.EVENT
+        ]
+        assert scores
+        assert any(s.outcome is ConsensusOutcome.DIVERGENCE for s in scores)
+
+    async def test_one_event_per_score_not_per_trade(self, tmp_path: Path) -> None:
+        """The count is what the shadow gate reads. If only traded decisions
+        were recorded, a desk that correctly refused everything would look
+        like a desk that decided nothing.
+
+        TWO symbols, deliberately. With one, `scores[:1]` is the whole list
+        and a mutation publishing only the first score passes - which it did.
+        """
+        pipeline, bus, _, _ = await build(tmp_path, symbols=("XAUUSD", "EURUSD"))
+        result = await pipeline.tick(now=OPEN)
+
+        assert result.consensus >= 2, "the fixture must produce more than one score"
+
+        published = [s for s, _ in bus.published if s == ConsensusScore.EVENT]
+        assert len(published) == result.consensus

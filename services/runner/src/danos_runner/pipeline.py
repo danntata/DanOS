@@ -43,12 +43,14 @@ one-quarter of its work looks exactly like a quiet market.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from danos_contracts import ConsensusOutcome
+from danos_contracts import ConsensusOutcome, Envelope, new_trace
 from danos_contracts.events import ConsensusScore, KronosForecast
+from danos_data.ports import SnapshotBus
 from danos_data.providers import ProviderError, infer_asset_class
 from danos_data.service import DataService
 from danos_decision import RankingPolicy, TokenGovernor, run_cycle
@@ -58,6 +60,8 @@ from danos_desk import DeskService
 from danos_runner.forecast_client import ForecastClient, ForecastUnavailable
 
 log = logging.getLogger("danos.runner.pipeline")
+
+PRODUCER = "runner@0.1.0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +115,7 @@ class Pipeline:
         governor: TokenGovernor,
         council: Council | None,
         config: PipelineConfig,
+        bus: SnapshotBus,
     ) -> None:
         self._data = data
         self._forecaster = forecaster
@@ -122,6 +127,9 @@ class Pipeline:
         self._governor = governor
         self._council = council
         self._config = config
+        # The decision stage publishes its own event. Not optional: see
+        # _publish_scores for what its absence cost.
+        self._bus = bus
 
     async def tick(self, now: datetime | None = None) -> TickResult:
         ts = now or datetime.now(UTC)
@@ -196,6 +204,7 @@ class Pipeline:
         )
         result.consensus = len(decision.scores)
         result.notes.extend(decision.notes)
+        await self._publish_scores(decision.scores)
 
         # ── 4. desk ──────────────────────────────────────────────────────────
         by_symbol = {f.symbol: f for f in forecasts}
@@ -206,6 +215,38 @@ class Pipeline:
             await self._submit(score, by_symbol[score.symbol], forecast_started, result)
 
         return result
+
+    async def _publish_scores(self, scores: Sequence[ConsensusScore]) -> None:
+        """Record every consensus, INCLUDING the vetoed ones.
+
+        consensus.score.v1 was defined in contracts, read by the shadow
+        promotion gate, read by the dashboard's decisions panel, and named in
+        the desk's own header diagram - and written by nothing at all. Three
+        consumers of an event no producer produced.
+
+        What that cost, in order of how long it would have taken to notice:
+
+          SHADOW COULD NEVER PROMOTE. Its gate is 100 signals, signals are
+          counted as consensus.score.v1 rows, and the count was structurally
+          zero. The desk would have sat in shadow forever with a page politely
+          explaining it needed 100 more signals.
+
+          THE DASHBOARD'S DECISIONS PANEL WAS PERMANENTLY EMPTY, which reads
+          as "the system decided nothing" rather than "nobody wrote it down".
+
+          THE AUDIT TRAIL HAD A HOLE EXACTLY WHERE THE DECISION LIVES. Bars in,
+          forecast recorded, fill recorded - and the reasoning that connects
+          them absent.
+
+        Published HERE rather than in the desk because a DIVERGENCE veto never
+        reaches the desk. That is the decision most worth having a record of,
+        and _submit's own comment claimed it was "already recorded".
+        """
+        for score in scores:
+            await self._bus.publish(
+                ConsensusScore.EVENT,
+                Envelope.wrap(score, trace_id=new_trace(), producer=PRODUCER),
+            )
 
     async def _submit(
         self,
