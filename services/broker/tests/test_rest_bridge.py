@@ -8,13 +8,16 @@ trades on a broker it cannot actually see.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from decimal import Decimal
 
 import httpx
 import pytest
-from danos_broker import AccountMismatchError, BrokerUnavailableError
+from danos_broker import AccountMismatchError, BrokerError, BrokerUnavailableError
 from danos_broker.rest import Mt5RestBridge
+from danos_contracts import AssetClass, ExecutionMode, OrderType, Side
+from danos_contracts.events import OrderIntent, OrderValidated
 
 TOKEN = "test-bridge-token-not-real"  # danos:allow-secret
 
@@ -201,3 +204,103 @@ class TestAccountBinding:
     async def test_connect_succeeds_on_the_right_account(self) -> None:
         b = bridge(responder({"/account": ACCOUNT_BODY, "/health": HEALTH_BODY}))
         await b.connect()
+
+
+FILL_BODY = {
+    "fill": {
+        "symbol": "XAUUSD",
+        "side": "buy",
+        "volume": "0.10",
+        "fill_price": "3350.30",
+        "expected_price": "3350.00",
+        "slippage_bps": 0.9,
+        "broker_order_id": "998877",
+        "broker": "mt5:ICMarketsSC-Demo",
+        "account_login": "52983217",
+        "fee": "0.70",
+        "mode": "demo",
+        "filled_at": "2026-08-01T12:00:00Z",
+    },
+    "replayed": False,
+}
+
+
+def validated() -> OrderValidated:
+    return OrderValidated(
+        intent=OrderIntent(
+            symbol="XAUUSD",
+            asset_class=AssetClass.METAL,
+            side=Side.BUY,
+            order_type=OrderType.MARKET,
+            volume=Decimal("0.10"),
+            stop_loss=Decimal("3340.00"),
+            take_profit=Decimal("3370.00"),
+            mode=ExecutionMode.DEMO,
+            strategy="test",
+            confidence=0.8,
+        ),
+        mandate_version=1,
+        checks_passed=["symbol", "volume"],
+    )
+
+
+class TestPlace:
+    async def test_a_fill_is_returned(self) -> None:
+        b = bridge(responder({"/place": FILL_BODY}))
+        fill = await b.place(validated())
+        assert fill.broker_order_id == "998877"
+        assert fill.fill_price == Decimal("3350.30")
+
+    async def test_every_call_carries_an_idempotency_key(self) -> None:
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(json.loads(request.content)["idempotency_key"])
+            return httpx.Response(200, json=FILL_BODY)
+
+        b = bridge(handler)
+        await b.place(validated())
+        await b.place(validated())
+        assert len(seen) == 2
+        assert all(len(k) >= 8 for k in seen)
+        assert seen[0] != seen[1], "two distinct orders must not share a key"
+
+    async def test_a_retry_reuses_the_same_key(self) -> None:
+        """THE point of the key. A timeout leaves 'never arrived' and 'filled,
+        reply lost' indistinguishable, and retrying blind doubles a position."""
+        keys: list[str] = []
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            keys.append(json.loads(request.content)["idempotency_key"])
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise httpx.ReadTimeout("slow", request=request)
+            return httpx.Response(200, json={**FILL_BODY, "replayed": True})
+
+        b = bridge(handler)
+        fill = await b.place(validated())
+        assert calls["n"] == 2, "the timeout was retried once"
+        assert keys[0] == keys[1], "the retry MUST reuse the key or it double-sends"
+        assert fill.broker_order_id == "998877"
+
+    async def test_a_rejection_is_not_retried(self) -> None:
+        """A venue rejection is a decision, not a blip. Retrying it just asks
+        the same question again and burns the rate limit."""
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return httpx.Response(422, json={"kind": "rejected", "detail": "retcode 10027"})
+
+        with pytest.raises(BrokerError):
+            await bridge(handler).place(validated())
+        assert calls["n"] == 1
+
+
+class TestFlattenAll:
+    async def test_it_returns_every_fill(self) -> None:
+        b = bridge(responder({"/flatten_all": {"fills": [FILL_BODY["fill"]]}}))
+        fills = await b.flatten_all()
+        assert len(fills) == 1
+        assert fills[0].symbol == "XAUUSD"

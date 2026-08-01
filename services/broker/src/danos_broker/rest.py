@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 import httpx
+from danos_contracts import new_id
 from danos_contracts.events import Fill, OrderValidated
 
 from danos_broker.adapter import (
@@ -33,7 +34,10 @@ from danos_broker.adapter import (
 from danos_broker.wire import (
     AccountPayload,
     FillPayload,
+    FlattenResponse,
     HealthPayload,
+    PlaceRequest,
+    PlaceResponse,
     PositionPayload,
 )
 
@@ -171,10 +175,41 @@ class Mt5RestBridge:
         return [_to_position(PositionPayload.model_validate(item)) for item in raw]
 
     async def place(self, order: OrderValidated) -> Fill:
-        raise NotImplementedError  # Task 4
+        """Place one order. Retried at most once, ALWAYS with the same key.
+
+        The key is generated here, by the caller, because the caller is what
+        retries. A timeout leaves "never arrived" and "filled, reply lost"
+        indistinguishable, and a blind retry doubles a position - so the second
+        attempt carries the first attempt's key and the bridge replays the
+        recorded fill instead of placing again.
+
+        A process restart loses the key, and that is correct: after a restart
+        the reconciliation gate is closed and the desk must re-read positions()
+        before it sends anything at all.
+        """
+        key = new_id()
+        body = PlaceRequest(order=order.model_dump(mode="json"), idempotency_key=key).model_dump(
+            mode="json"
+        )
+
+        try:
+            raw = await self._request("POST", "/place", body)
+        except BrokerUnavailableError:
+            # ONE retry, same key. Unreachable might mean the order landed.
+            log.warning("place() did not answer; retrying ONCE with the same key")
+            raw = await self._request("POST", "/place", body)
+
+        resp = PlaceResponse.model_validate(raw)
+        if resp.replayed:
+            log.warning(
+                "bridge replayed a recorded fill for %s - the first attempt DID land",
+                order.intent.symbol,
+            )
+        return _to_fill(resp.fill)
 
     async def flatten_all(self) -> list[Fill]:
-        raise NotImplementedError  # Task 4
+        resp = FlattenResponse.model_validate(await self._request("POST", "/flatten_all", {}))
+        return [_to_fill(f) for f in resp.fills]
 
 
 def _to_position(p: PositionPayload) -> Position:
