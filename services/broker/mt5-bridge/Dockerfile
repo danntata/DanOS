@@ -31,14 +31,24 @@ RUN dpkg --add-architecture i386 && apt-get update && apt-get install -y --no-in
         xdotool \
         ca-certificates curl wget \
         procps \
+        # python3 is used only to unzip the Windows Python (no `unzip` in the
+        # image) and is never the interpreter that talks to MetaTrader.
+        python3-minimal \
     && rm -rf /var/lib/apt/lists/*
 
 # Python FOR WINDOWS, inside the Wine prefix. The MetaTrader5 package is a
 # Windows-only IPC client - a Linux Python cannot import it, which is the whole
 # reason this container exists.
+#
+# THE EMBEDDABLE ZIP, NOT THE .exe INSTALLER. The official installer is a
+# bootstrapper that shells out to msiexec and wants elevation; under Wine it
+# exits 1 IMMEDIATELY, printing nothing at all. The entrypoint then waited five
+# minutes for a file that was never going to appear and blamed emulation. The
+# zip is just files, so there is nothing to fail.
 ARG PYTHON_WIN_VERSION=3.11.9
-RUN wget -q "https://www.python.org/ftp/python/${PYTHON_WIN_VERSION}/python-${PYTHON_WIN_VERSION}-amd64.exe" \
-      -O /tmp/python-installer.exe
+RUN wget -q "https://www.python.org/ftp/python/${PYTHON_WIN_VERSION}/python-${PYTHON_WIN_VERSION}-embed-amd64.zip" \
+      -O /tmp/python-embed.zip \
+ && wget -q https://bootstrap.pypa.io/get-pip.py -O /tmp/get-pip.py
 
 COPY services/broker/mt5-bridge/entrypoint.sh /entrypoint.sh
 COPY services/broker/mt5-bridge/rpyc_server.py /opt/rpyc_server.py

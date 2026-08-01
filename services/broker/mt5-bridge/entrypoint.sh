@@ -12,7 +12,7 @@ export WINEPREFIX
 export DISPLAY="${DISPLAY:-:99}"
 
 MT5_URL="https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
-PY_INSTALLER="/tmp/python-installer.exe"
+PY_EMBED_ZIP="/tmp/python-embed.zip"
 WIN_PY="${WINEPREFIX}/drive_c/Python311/python.exe"
 TERMINAL="${WINEPREFIX}/drive_c/Program Files/MetaTrader 5/terminal64.exe"
 
@@ -82,29 +82,67 @@ bootstrap_wine() {
 }
 
 install_python() {
-  if [[ -f "${WIN_PY}" ]]; then
+  if [[ -f "${WIN_PY}" ]] && [[ -f "${WINEPREFIX}/.danos-python-ready" ]]; then
     log "windows python already installed"
     return
   fi
-  log "installing Python for Windows into the wine prefix"
-  wine "${PY_INSTALLER}" /quiet InstallAllUsers=1 TargetDir='C:\Python311' \
-      PrependPath=1 Include_test=0 >/dev/null 2>&1 || true
-  wineserver -w || true
-  # Under emulation the installer can take minutes, not seconds.
-  for _ in $(seq 1 60); do
-    [[ -f "${WIN_PY}" ]] && break
-    sleep 5
-  done
-  [[ -f "${WIN_PY}" ]] || {
-    log "FAILED: windows python did not install after 5 minutes"
-    log "  on Apple Silicon this stack runs under emulation and may simply not work;"
-    log "  the supported target for the bridge is an x86_64 host"
-    exit 1
-  }
 
+  # THE EMBEDDABLE ZIP, NOT THE .exe INSTALLER. See the Dockerfile: the
+  # official installer is a bootstrapper that shells out to msiexec, and under
+  # Wine it exits 1 immediately with NO output whatsoever. Unpacking a zip has
+  # nothing to fail.
+  log "unpacking Python for Windows into the wine prefix"
+  mkdir -p "$(dirname "${WIN_PY}")"
+  python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" \
+      "${PY_EMBED_ZIP}" "$(dirname "${WIN_PY}")" \
+    || { log "FAILED: could not unpack ${PY_EMBED_ZIP}"; exit 1; }
+  [[ -f "${WIN_PY}" ]] || { log "FAILED: ${WIN_PY} missing after unpack"; exit 1; }
+
+  # The embeddable build ships with site DISABLED, which means no pip and no
+  # site-packages. Enabling it is what turns it from a bundled runtime into a
+  # usable interpreter.
+  local pth
+  pth="$(ls "$(dirname "${WIN_PY}")"/python*._pth 2>/dev/null | head -1)"
+  [[ -n "${pth}" ]] || { log "FAILED: no ._pth file in the embeddable package"; exit 1; }
+  sed -i 's|^#import site|import site|' "${pth}"
+  log "enabled site in $(basename "${pth}")"
+
+  log "installing pip"
+  wine "${WIN_PY}" /tmp/get-pip.py --no-warn-script-location \
+    || { log "FAILED: get-pip.py inside wine"; exit 1; }
+
+  # NUMPY MUST STAY ON 1.x. MetaTrader5 pulls numpy in, and numpy >= 2 calls
+  # ucrtbase.dll.crealf, which Wine 8 does not implement:
+  #
+  #   wine: Call from ... to unimplemented function ucrtbase.dll.crealf, aborting
+  #
+  # The abort happens at IMPORT time, so every single call into MetaTrader5
+  # dies before it does anything. Pinning here rather than hoping pip resolves
+  # a compatible version on its own.
   log "installing MetaTrader5 + rpyc (WINDOWS wheels, inside the prefix)"
-  wine "${WIN_PY}" -m pip install --no-warn-script-location --quiet \
-      MetaTrader5 rpyc || { log "FAILED: pip install inside wine"; exit 1; }
+  wine "${WIN_PY}" -m pip install --no-warn-script-location \
+      "numpy<2" MetaTrader5 rpyc \
+    || { log "FAILED: pip install inside wine"; exit 1; }
+
+  # Prove the three imports work NOW, at install time, rather than discovering
+  # it when the first order is sent. Python writes the result itself: wine
+  # cannot initialise its standard streams when stdout is redirected to a file,
+  # which fails in a way that looks exactly like an import error.
+  log "verifying the imports"
+  rm -f "${WINEPREFIX}/drive_c/danos-import-check.txt"
+  wine "${WIN_PY}" -c "
+import MetaTrader5, rpyc, numpy, pathlib
+pathlib.Path(r'C:\\danos-import-check.txt').write_text(
+    'MetaTrader5 ' + MetaTrader5.__version__ + ' | rpyc ' + rpyc.__version__ +
+    ' | numpy ' + numpy.__version__)
+" || true
+  if [[ ! -f "${WINEPREFIX}/drive_c/danos-import-check.txt" ]]; then
+    log "FAILED: MetaTrader5/rpyc/numpy do not import under wine"
+    log "  this is the check that exists so a broken prefix cannot look healthy"
+    exit 1
+  fi
+  log "imports ok: $(cat "${WINEPREFIX}/drive_c/danos-import-check.txt")"
+  touch "${WINEPREFIX}/.danos-python-ready"
 }
 
 install_terminal() {
