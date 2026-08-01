@@ -115,7 +115,19 @@ class LlmConfig:
             if not self.base_url:
                 msg = f"{provider} requires llm_base_url (or ollama_endpoint)"
                 raise ValueError(msg)
-            return self.base_url.rstrip("/")
+            base = self.base_url.rstrip("/")
+            # OLLAMA'S OPENAI-COMPATIBLE LAYER LIVES AT /v1. Its own API is at
+            # /api/chat, and `ollama_endpoint` naturally reads as the server
+            # root - which is what an operator types, and what the container
+            # advertises. Without this, http://ollama:11434 becomes
+            # .../chat/completions and every debate returns 404.
+            #
+            # Appended HERE rather than documented in the vault help, because a
+            # help string only reaches the operators who read it, and the
+            # failure is a silent degradation to kronos_only.
+            if provider == "ollama" and not base.endswith("/v1"):
+                base = f"{base}/v1"
+            return base
         url = PROVIDER_BASE_URLS.get(provider)
         if url is None:
             known = ", ".join([*sorted(PROVIDER_BASE_URLS), "ollama", "openai_compatible"])

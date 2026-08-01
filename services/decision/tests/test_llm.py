@@ -108,6 +108,30 @@ class TestConfigResolution:
         cfg = LlmConfig(provider="ollama", api_key="", model="llama3", base_url="http://x:11434/v1")
         assert cfg.resolve_base_url() == "http://x:11434/v1"
 
+    def test_the_server_ROOT_is_promoted_to_the_openai_compatible_path(self) -> None:
+        """`ollama_endpoint` reads as the server root - which is what the
+        container advertises and what an operator types. Ollama's own API is
+        at /api/chat and its OpenAI-compatible layer is at /v1, so without
+        this http://ollama:11434 became .../chat/completions and every debate
+        returned 404. The desk degraded to kronos_only exactly as designed,
+        which is a correct response to a misconfiguration nobody had made."""
+        cfg = LlmConfig(provider="ollama", api_key="", model="qwen2.5:3b",
+                        base_url="http://ollama:11434")
+        assert cfg.resolve_base_url() == "http://ollama:11434/v1"
+
+    def test_it_does_not_double_up_when_v1_is_already_there(self) -> None:
+        cfg = LlmConfig(provider="ollama", api_key="", model="x",
+                        base_url="http://ollama:11434/v1/")
+        assert cfg.resolve_base_url() == "http://ollama:11434/v1"
+
+    def test_openai_compatible_is_left_ALONE(self) -> None:
+        """Only ollama gets this. A custom OpenAI-compatible endpoint may
+        legitimately live anywhere, and appending /v1 to someone's proxy URL
+        would break a working configuration to fix a different product's."""
+        cfg = LlmConfig(provider="openai_compatible", api_key="k", model="x",
+                        base_url="https://proxy.internal/llm")
+        assert cfg.resolve_base_url() == "https://proxy.internal/llm"
+
         with pytest.raises(ValueError, match="requires llm_base_url"):
             LlmConfig(provider="ollama", api_key="", model="llama3").resolve_base_url()
 
