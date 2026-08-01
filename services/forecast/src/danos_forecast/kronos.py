@@ -12,16 +12,24 @@ with no ML stack at all.
 MODEL LOADED ONCE, AT STARTUP, NEVER PER REQUEST. Per-request loading is the
 single most expensive mistake available here.
 
-⚠️  INTEGRATION POINT NOT YET VERIFIED AGAINST THE REPO ⚠️
-`_predict_raw()` is the ONE place that touches Kronos's own API. I have not run
-it against the real package, so its exact call signature must be checked against
-github.com/shiyu-coder/Kronos before M1 is called done. Everything else in this
-file - percentile reduction, dispersion, direction probability - operates on a
-plain list of sampled paths and is already correct and tested.
+WHY WE CALL predict() N TIMES INSTEAD OF ONCE WITH sample_count=N:
 
-It raises ForecastError rather than returning a plausible-looking zero if the
-API does not match, so a mismatch fails loudly at startup instead of quietly
-producing forecasts from nothing.
+Kronos's `predict(..., sample_count=k)` does NOT return k paths. Inside
+`auto_regressive_inference` it reshapes to (batch, sample_count, seq, features)
+and then does `np.mean(preds, axis=1)` - averaging the sample dimension away
+before you ever see it. The call returns a single mean path.
+
+Passing sample_count=30 and reading the result as a distribution would give a
+dispersion of exactly zero, a direction probability of 1.0 or 0.0, and stops
+placed at a percentile of one point. Every downstream consumer would keep
+working and every number would be wrong - sizing would read a mean path as
+perfect certainty. That is precisely the failure this codebase exists to make
+impossible, so we sample by REPEATED CALLS at sample_count=1 and keep the paths.
+
+The cost is real: N sequential forward passes rather than one batched pass.
+That is the price of the dispersion actually existing, and it is why
+REDUCE_SAMPLE_COUNT is the LAST dial in the benchmark's degradation order
+rather than the first.
 """
 
 from __future__ import annotations
@@ -30,6 +38,7 @@ import logging
 import math
 import statistics
 import time
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -158,6 +167,51 @@ class FakeForecaster:
         )
 
 
+def _future_timestamps(window: list[Candle], horizon_bars: int) -> list[datetime]:
+    """Extend the observed bar cadence forward by `horizon_bars`.
+
+    The cadence is MEASURED from the last two bars rather than passed in,
+    because a timeframe argument that disagrees with the actual data would
+    label the forecast with a horizon it does not have.
+    """
+    if len(window) < 2:
+        msg = "need at least two bars to infer the bar interval"
+        raise ForecastError(msg)
+
+    step = window[-1].ts - window[-2].ts
+    if step <= timedelta(0):
+        msg = f"bars are not in ascending time order (step {step})"
+        raise ForecastError(msg)
+
+    last = window[-1].ts
+    return [last + step * (i + 1) for i in range(horizon_bars)]
+
+
+def _assert_paths_differ(paths: list[list[float]]) -> None:
+    """Refuse a 'distribution' whose paths are all identical.
+
+    If upstream ever makes predict() deterministic - or someone 'optimises'
+    this into one call with sample_count=N - every path collapses to the same
+    numbers. Dispersion becomes 0.0, direction probability becomes exactly 1.0
+    or 0.0, and the sizing logic reads a mean path as perfect certainty. Every
+    downstream component keeps working and every number is wrong.
+
+    This is the cheapest possible check for the most expensive possible bug.
+    """
+    if len(paths) < 2:
+        return
+    first = paths[0]
+    if all(p == first for p in paths[1:]):
+        msg = (
+            f"Kronos returned {len(paths)} IDENTICAL paths. That is a point estimate "
+            f"wearing a distribution's clothes: dispersion would be 0.0 and direction "
+            f"probability exactly 1.0 or 0.0, so sizing would read a mean path as "
+            f"certainty. Check that predict() is being called per-sample and that "
+            f"sampling (T/top_p) is still enabled upstream."
+        )
+        raise ForecastError(msg)
+
+
 class KronosForecaster:
     """The real thing. Loads torch and the model once, lazily."""
 
@@ -210,23 +264,65 @@ class KronosForecaster:
     def _predict_raw(
         self, candles: list[Candle], horizon_bars: int, sample_count: int
     ) -> list[list[float]]:
-        """⚠️ THE ONE UNVERIFIED INTEGRATION POINT.
+        """Sample `sample_count` INDEPENDENT paths of `horizon_bars` closes.
 
-        Must be checked against github.com/shiyu-coder/Kronos before M1 is
-        signed off. Everything downstream of it operates on a plain list of
-        sampled paths and is already correct.
+        One predict() call per path, at sample_count=1. See the module docstring:
+        upstream averages its own sample dimension away, so asking it for N
+        samples returns one mean path wearing a distribution's clothes.
 
-        Raises rather than returning a plausible zero, so a signature mismatch
-        fails at startup instead of quietly producing forecasts from nothing.
+        Each call is stochastic (temperature + nucleus sampling), so repeated
+        calls on identical input genuinely differ. That is the property the
+        whole dispersion story rests on, and `_assert_paths_differ` checks it
+        rather than assuming it.
         """
         self._ensure_loaded()
-        msg = (
-            "KronosForecaster._predict_raw is not yet verified against the upstream API. "
-            "Wire it to KronosPredictor.predict(...) and confirm the returned shape is "
-            "sample_count paths of horizon_bars closes. Until then the service must run "
-            "with FakeForecaster or the replay harness."
+
+        try:
+            import pandas as pd
+        except ImportError as exc:  # pragma: no cover - needs the real package
+            msg = "pandas is required by the Kronos adapter"
+            raise ForecastError(msg) from exc
+
+        window = candles[-self._max_context :]
+        x_df = pd.DataFrame(
+            {
+                "open": [float(c.open) for c in window],
+                "high": [float(c.high) for c in window],
+                "low": [float(c.low) for c in window],
+                "close": [float(c.close) for c in window],
+                "volume": [float(c.volume) for c in window],
+                # Upstream's own example carries an `amount` column. We do not
+                # receive it, and turnover is close*volume by definition.
+                "amount": [float(c.close) * float(c.volume) for c in window],
+            }
         )
-        raise ForecastError(msg)
+        x_timestamp = pd.Series([c.ts for c in window])
+        y_timestamp = pd.Series(_future_timestamps(window, horizon_bars))
+
+        paths: list[list[float]] = []
+        for _ in range(sample_count):
+            pred = self._predictor.predict(
+                df=x_df,
+                x_timestamp=x_timestamp,
+                y_timestamp=y_timestamp,
+                pred_len=horizon_bars,
+                T=1.0,
+                top_p=0.9,
+                sample_count=1,
+                verbose=False,
+            )
+            closes = [float(v) for v in pred["close"].tolist()]
+            if len(closes) != horizon_bars:
+                msg = (
+                    f"Kronos returned {len(closes)} closes for a {horizon_bars}-bar "
+                    f"horizon. The upstream API has changed shape; refusing to "
+                    f"reduce a distribution we cannot read."
+                )
+                raise ForecastError(msg)
+            paths.append(closes)
+
+        _assert_paths_differ(paths)
+        return paths
 
     async def forecast(
         self, symbol: str, candles: list[Candle], *, horizon_bars: int, sample_count: int

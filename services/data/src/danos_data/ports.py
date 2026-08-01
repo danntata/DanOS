@@ -38,6 +38,10 @@ class SnapshotStore(Protocol):
         candles: Sequence[Candle],
     ) -> str: ...  # pragma: no cover - protocol
 
+    async def fetch_snapshot(  # pragma: no cover - protocol
+        self, snapshot_id: str
+    ) -> list[Candle]: ...
+
     async def healthy(self) -> bool: ...  # pragma: no cover - protocol
 
 
@@ -60,8 +64,10 @@ class FakeStore:
     def __init__(self) -> None:
         self.writes: list[dict[str, object]] = []
         self.fail_with: Exception | None = None
+        self.read_fail_with: Exception | None = None
         self.is_healthy = True
         self._counter = 0
+        self._bars: dict[str, list[Candle]] = {}
 
     async def healthy(self) -> bool:
         return self.is_healthy
@@ -87,7 +93,20 @@ class FakeStore:
                 "count": len(candles),
             }
         )
+        self._bars[snapshot_id] = list(candles)
         return snapshot_id
+
+    async def fetch_snapshot(self, snapshot_id: str) -> list[Candle]:
+        if self.read_fail_with is not None:
+            raise self.read_fail_with
+        # An unknown id returns empty rather than raising, matching Timescale:
+        # a snapshot that was trimmed away is a normal condition, and the
+        # caller must decide what to do about it.
+        return list(self._bars.get(snapshot_id, []))
+
+    def seed(self, snapshot_id: str, candles: Sequence[Candle]) -> None:
+        """Place bars under an id without going through a write."""
+        self._bars[snapshot_id] = list(candles)
 
 
 class FakeBus:

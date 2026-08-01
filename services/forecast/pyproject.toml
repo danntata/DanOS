@@ -5,9 +5,10 @@ description = "DanOS forecast service: Kronos gating and sizing, with a startup 
 requires-python = ">=3.12,<3.13"
 dependencies = ["danos-contracts", "danos-data"]
 
-# NOTE: torch and the Kronos package are installed only in the forecast
+# NOTE: torch, pandas and the Kronos package are installed only in the forecast
 # CONTAINER, with the CPU-only wheel. They are deliberately absent here so the
 # Protocol, benchmark, service loop and tests run without a 2.5GB dependency.
+# Everything that needs them lives behind KronosForecaster._ensure_loaded().
 
 [build-system]
 requires = ["hatchling"]

@@ -85,5 +85,8 @@ warn_unreachable = true
 exclude = "services/broker/mt5-bridge/"
 
 [[tool.mypy.overrides]]
-module = ["asyncpg.*"]
+# Third-party packages that ship no type information. pandas is imported only
+# inside the Kronos adapter's lazy path, so pulling pandas-stubs into every
+# developer's environment to type six DataFrame lines is not worth it.
+module = ["asyncpg.*", "pandas.*"]
 ignore_missing_imports = true

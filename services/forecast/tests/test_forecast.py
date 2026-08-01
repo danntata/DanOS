@@ -247,30 +247,89 @@ class TestKronosIntegrationPointIsHonest:
     async def test_never_returns_a_forecast_it_did_not_compute(self) -> None:
         with pytest.raises(ForecastError) as exc:
             await KronosForecaster().forecast("XAUUSD", candles(), horizon_bars=12, sample_count=30)
-        # Whichever guard fired, it must say WHICH and be actionable.
-        assert any(marker in str(exc.value) for marker in ("not importable", "not yet verified")), (
-            f"unhelpful failure message: {exc.value}"
-        )
+        assert "not importable" in str(exc.value), f"unhelpful failure: {exc.value}"
 
     async def test_missing_package_names_the_install_source(self) -> None:
         """On a box with no ML stack this is the guard that fires."""
         with pytest.raises(ForecastError, match="shiyu-coder/Kronos"):
             await KronosForecaster().forecast("XAUUSD", candles(), horizon_bars=12, sample_count=30)
 
-    def test_the_unverified_guard_is_still_present(self) -> None:
-        """Even once torch is installed, _predict_raw must refuse until its call
-        signature has been checked against upstream. Asserted on the source so
-        the guard cannot be silently deleted on a machine that cannot reach it."""
-        import inspect
-
-        from danos_forecast.kronos import KronosForecaster as K
-
-        src = inspect.getsource(K._predict_raw)
-        assert "not yet verified" in src
-        assert "raise ForecastError" in src
-
     async def test_reports_not_ready_before_load(self) -> None:
         assert not await KronosForecaster().ready()
+
+
+class TestIdenticalPathsAreRefused:
+    """The most expensive bug available in this integration, and the cheapest
+    check for it.
+
+    Kronos's own predict() averages its sample dimension away before returning
+    (`np.mean(preds, axis=1)` inside auto_regressive_inference). Asking it for
+    N samples in ONE call yields one mean path. If that path were read as a
+    distribution, dispersion would be 0.0 and direction probability exactly
+    1.0 or 0.0 - every downstream component would keep working and every
+    number would be wrong, with sizing reading a mean path as certainty.
+
+    So the adapter samples by repeated calls, and verifies the result actually
+    varies rather than trusting that it does.
+    """
+
+    def test_identical_paths_raise(self) -> None:
+        from danos_forecast.kronos import _assert_paths_differ
+
+        with pytest.raises(ForecastError, match="IDENTICAL"):
+            _assert_paths_differ([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]])
+
+    def test_the_message_explains_the_consequence_not_just_the_symptom(self) -> None:
+        from danos_forecast.kronos import _assert_paths_differ
+
+        with pytest.raises(ForecastError) as exc:
+            _assert_paths_differ([[1.0], [1.0]])
+        text = str(exc.value)
+        assert "dispersion" in text
+        assert "sample_count" in text or "predict()" in text
+
+    def test_genuinely_varying_paths_pass(self) -> None:
+        from danos_forecast.kronos import _assert_paths_differ
+
+        _assert_paths_differ([[1.0, 2.0], [1.0, 2.1], [0.9, 2.0]])
+
+    def test_a_single_path_is_not_a_contradiction(self) -> None:
+        """sample_count=1 is a degenerate but legitimate configuration; it
+        cannot be self-inconsistent."""
+        from danos_forecast.kronos import _assert_paths_differ
+
+        _assert_paths_differ([[1.0, 2.0]])
+
+
+class TestFutureTimestamps:
+    def test_cadence_is_measured_from_the_bars(self) -> None:
+        from danos_forecast.kronos import _future_timestamps
+
+        out = _future_timestamps(candles(n=10), 3)
+        assert len(out) == 3
+        assert out[1] - out[0] == timedelta(minutes=5)
+
+    def test_the_first_predicted_bar_follows_the_last_observed_one(self) -> None:
+        from danos_forecast.kronos import _future_timestamps
+
+        bars = candles(n=10)
+        out = _future_timestamps(bars, 2)
+        assert out[0] == bars[-1].ts + timedelta(minutes=5)
+
+    def test_out_of_order_bars_are_refused(self) -> None:
+        """A negative step would generate timestamps running backwards and
+        label the forecast with a horizon it does not have."""
+        from danos_forecast.kronos import _future_timestamps
+
+        bars = candles(n=10)
+        with pytest.raises(ForecastError, match="ascending"):
+            _future_timestamps([bars[5], bars[2]], 3)
+
+    def test_one_bar_cannot_imply_a_cadence(self) -> None:
+        from danos_forecast.kronos import _future_timestamps
+
+        with pytest.raises(ForecastError, match="two bars"):
+            _future_timestamps(candles(n=1), 3)
 
 
 class TestBenchmark:
