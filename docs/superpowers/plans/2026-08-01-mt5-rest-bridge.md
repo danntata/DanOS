@@ -966,42 +966,43 @@ Expected: FAIL — `NotImplementedError`
 - [ ] **Step 3: Implement — replace the two stubs in `rest.py`**
 
 ```python
-    async def place(self, order: OrderValidated) -> Fill:
-        """Place one order. Retried at most once, ALWAYS with the same key.
+async def place(self, order: OrderValidated) -> Fill:
+    """Place one order. Retried at most once, ALWAYS with the same key.
 
-        The key is generated here, by the caller, because the caller is what
-        retries. A timeout leaves "never arrived" and "filled, reply lost"
-        indistinguishable, and a blind retry doubles a position - so the second
-        attempt carries the first attempt's key and the bridge replays the
-        recorded fill instead of placing again.
+    The key is generated here, by the caller, because the caller is what
+    retries. A timeout leaves "never arrived" and "filled, reply lost"
+    indistinguishable, and a blind retry doubles a position - so the second
+    attempt carries the first attempt's key and the bridge replays the
+    recorded fill instead of placing again.
 
-        A process restart loses the key, and that is correct: after a restart
-        the reconciliation gate is closed and the desk must re-read positions()
-        before it sends anything at all.
-        """
-        key = new_id()
-        body = PlaceRequest(
-            order=order.model_dump(mode="json"), idempotency_key=key
-        ).model_dump(mode="json")
+    A process restart loses the key, and that is correct: after a restart
+    the reconciliation gate is closed and the desk must re-read positions()
+    before it sends anything at all.
+    """
+    key = new_id()
+    body = PlaceRequest(order=order.model_dump(mode="json"), idempotency_key=key).model_dump(
+        mode="json"
+    )
 
-        try:
-            raw = await self._request("POST", "/place", body)
-        except BrokerUnavailableError:
-            # ONE retry, same key. Unreachable might mean the order landed.
-            log.warning("place() did not answer; retrying ONCE with the same key")
-            raw = await self._request("POST", "/place", body)
+    try:
+        raw = await self._request("POST", "/place", body)
+    except BrokerUnavailableError:
+        # ONE retry, same key. Unreachable might mean the order landed.
+        log.warning("place() did not answer; retrying ONCE with the same key")
+        raw = await self._request("POST", "/place", body)
 
-        resp = PlaceResponse.model_validate(raw)
-        if resp.replayed:
-            log.warning(
-                "bridge replayed a recorded fill for %s - the first attempt DID land",
-                order.intent.symbol,
-            )
-        return _to_fill(resp.fill)
+    resp = PlaceResponse.model_validate(raw)
+    if resp.replayed:
+        log.warning(
+            "bridge replayed a recorded fill for %s - the first attempt DID land",
+            order.intent.symbol,
+        )
+    return _to_fill(resp.fill)
 
-    async def flatten_all(self) -> list[Fill]:
-        resp = FlattenResponse.model_validate(await self._request("POST", "/flatten_all", {}))
-        return [_to_fill(f) for f in resp.fills]
+
+async def flatten_all(self) -> list[Fill]:
+    resp = FlattenResponse.model_validate(await self._request("POST", "/flatten_all", {}))
+    return [_to_fill(f) for f in resp.fills]
 ```
 
 Add at module level:
@@ -1080,9 +1081,7 @@ TOKEN = "server-side-token-not-real"  # danos:allow-secret
 
 def client(mt5: FakeMt5) -> httpx.AsyncClient:
     app = create_bridge_app(mt5, token=TOKEN, broker_label="mt5:TestBroker")
-    return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://bridge"
-    )
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://bridge")
 
 
 def auth() -> dict[str, str]:
@@ -1575,9 +1574,7 @@ async def make_replay() -> ReplayBroker:
 async def make_rest() -> Mt5RestBridge:
     app = create_bridge_app(FakeMt5(), token=TOKEN, broker_label="mt5:Test")
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://b")
-    bridge = Mt5RestBridge(
-        "http://b", token=TOKEN, expected_login="52983217", client=client
-    )
+    bridge = Mt5RestBridge("http://b", token=TOKEN, expected_login="52983217", client=client)
     await bridge.connect()
     return bridge
 
@@ -1723,7 +1720,7 @@ def _bridge_staleness(source: object) -> float:
 In `_submit`, replace the `bridge_staleness_seconds=0.0` argument with:
 
 ```python
-            bridge_staleness_seconds=_bridge_staleness(self._broker),
+bridge_staleness_seconds = (_bridge_staleness(self._broker),)
 ```
 
 - [ ] **Step 4: Run tests**
@@ -1755,37 +1752,35 @@ git commit -m "Wire BRIDGE_STALENESS: the trigger existed, nothing fed it"
 Replace the hard-coded `ReplayBroker` block with:
 
 ```python
-    broker_kind = os.environ.get("DANOS_BROKER", "replay").strip().lower()
-    if broker_kind == "mt5":
-        from danos_broker import Mt5RestBridge
+broker_kind = os.environ.get("DANOS_BROKER", "replay").strip().lower()
+if broker_kind == "mt5":
+    from danos_broker import Mt5RestBridge
 
-        login = (vault.get("mt5_login") or "").strip()
-        token = (vault.get("mt5_bridge_token") or "").strip()
-        if not login or not token:
-            raise SystemExit(
-                "FATAL: DANOS_BROKER=mt5 needs mt5_login and mt5_bridge_token in "
-                "the vault. Refusing to start rather than falling back to replay - "
-                "a runner that silently paper-trades when you asked for a live "
-                "venue is worse than one that will not start."
-            )
-        broker = Mt5RestBridge(
-            os.environ.get("DANOS_MT5_URL", "http://mt5-bridge:8084"),
-            token=token,
-            expected_login=login,
+    login = (vault.get("mt5_login") or "").strip()
+    token = (vault.get("mt5_bridge_token") or "").strip()
+    if not login or not token:
+        raise SystemExit(
+            "FATAL: DANOS_BROKER=mt5 needs mt5_login and mt5_bridge_token in "
+            "the vault. Refusing to start rather than falling back to replay - "
+            "a runner that silently paper-trades when you asked for a live "
+            "venue is worse than one that will not start."
         )
-        log.info("broker: MT5 bridge, account %s", login)
-    elif broker_kind == "replay":
-        broker = ReplayBroker(
-            expected_login="REPLAY",
-            default_costs=ReplayCosts(
-                spread_points=Decimal("0.30"), commission_per_lot=Decimal(7)
-            ),
-        )
-        log.warning("broker: REPLAY (paper fills). No live venue is attached.")
-    else:
-        raise SystemExit(f"FATAL: unknown DANOS_BROKER {broker_kind!r}; use replay or mt5")
+    broker = Mt5RestBridge(
+        os.environ.get("DANOS_MT5_URL", "http://mt5-bridge:8084"),
+        token=token,
+        expected_login=login,
+    )
+    log.info("broker: MT5 bridge, account %s", login)
+elif broker_kind == "replay":
+    broker = ReplayBroker(
+        expected_login="REPLAY",
+        default_costs=ReplayCosts(spread_points=Decimal("0.30"), commission_per_lot=Decimal(7)),
+    )
+    log.warning("broker: REPLAY (paper fills). No live venue is attached.")
+else:
+    raise SystemExit(f"FATAL: unknown DANOS_BROKER {broker_kind!r}; use replay or mt5")
 
-    await broker.connect()
+await broker.connect()
 ```
 
 Note: the vault is currently constructed *after* the broker. Move the `SecretStore` block above this one.

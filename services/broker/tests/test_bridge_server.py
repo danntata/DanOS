@@ -1,0 +1,171 @@
+"""The server that runs inside Wine, against FakeMt5.
+
+Runs in CI with no terminal, no Wine and no network - which is the point of
+having the MetaTrader calls behind one narrow surface.
+"""
+
+from __future__ import annotations
+
+import sys
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+from danos_contracts import AssetClass, ExecutionMode, OrderType, Side
+from danos_contracts.events import OrderIntent, OrderValidated
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "mt5-bridge"))
+
+from bridge_server import create_bridge_app  # noqa: E402
+from fakes import FakeMt5  # noqa: E402
+
+TOKEN = "server-side-token-not-real"  # danos:allow-secret
+
+
+def client(mt5: FakeMt5) -> httpx.AsyncClient:
+    app = create_bridge_app(mt5, token=TOKEN, broker_label="mt5:TestBroker")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://bridge")
+
+
+def auth() -> dict[str, str]:
+    return {"Authorization": f"Bearer {TOKEN}"}
+
+
+def _order_json() -> dict[str, Any]:
+    return OrderValidated(
+        intent=OrderIntent(
+            symbol="XAUUSD",
+            asset_class=AssetClass.METAL,
+            side=Side.BUY,
+            order_type=OrderType.MARKET,
+            volume=Decimal("0.10"),
+            stop_loss=Decimal("3340.00"),
+            take_profit=Decimal("3370.00"),
+            mode=ExecutionMode.DEMO,
+            strategy="test",
+            confidence=0.8,
+        ),
+        mandate_version=1,
+        checks_passed=["symbol"],
+    ).model_dump(mode="json")
+
+
+class TestAuth:
+    async def test_no_token_is_refused(self) -> None:
+        async with client(FakeMt5()) as c:
+            assert (await c.get("/health")).status_code == 401
+
+    async def test_a_wrong_token_is_refused(self) -> None:
+        async with client(FakeMt5()) as c:
+            resp = await c.get("/health", headers={"Authorization": "Bearer wrong"})
+            assert resp.status_code == 401
+
+    async def test_the_token_is_never_echoed(self) -> None:
+        """An error body that quotes the supplied token puts it in the
+        caller's logs, which is where tokens go to be leaked."""
+        async with client(FakeMt5()) as c:
+            resp = await c.get("/health", headers={"Authorization": "Bearer wrong"})
+            assert TOKEN not in resp.text
+            assert "wrong" not in resp.text
+
+
+class TestHealth:
+    async def test_it_reports_autotrading_separately(self) -> None:
+        """Connected, logged in and able-to-trade are three different facts,
+        and only the third decides whether an order will be accepted."""
+        mt5 = FakeMt5()
+        mt5.trade_allowed = False
+        async with client(mt5) as c:
+            body = (await c.get("/health", headers=auth())).json()
+        assert body["connected"] is True
+        assert body["autotrading"] is False
+
+
+class TestPlaceIsIdempotent:
+    async def test_a_repeated_key_does_not_reach_the_terminal_twice(self) -> None:
+        """Asserted on the MT5 CALL COUNT, not the response. An identical
+        response is exactly what a double-send would also produce."""
+        mt5 = FakeMt5()
+        body = {"order": _order_json(), "idempotency_key": "abcdefgh1234"}
+
+        async with client(mt5) as c:
+            first = await c.post("/place", json=body, headers=auth())
+            second = await c.post("/place", json=body, headers=auth())
+
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert mt5.order_send_calls == 1, "the second call MUST NOT have placed"
+        assert second.json()["replayed"] is True
+        assert first.json()["fill"] == second.json()["fill"]
+
+    async def test_a_different_key_does_place_again(self) -> None:
+        mt5 = FakeMt5()
+        async with client(mt5) as c:
+            await c.post(
+                "/place",
+                json={"order": _order_json(), "idempotency_key": "key-one-1234"},
+                headers=auth(),
+            )
+            await c.post(
+                "/place",
+                json={"order": _order_json(), "idempotency_key": "key-two-1234"},
+                headers=auth(),
+            )
+        assert mt5.order_send_calls == 2
+
+    async def test_a_missing_key_is_refused(self) -> None:
+        mt5 = FakeMt5()
+        async with client(mt5) as c:
+            resp = await c.post("/place", json={"order": _order_json()}, headers=auth())
+        assert resp.status_code == 400
+        assert mt5.order_send_calls == 0
+
+
+class TestRejectionsAreDistinctFromOutages:
+    async def test_a_bad_retcode_is_rejected_not_unavailable(self) -> None:
+        """10027 is AutoTrading disabled - a decision the terminal made. The
+        client must not retry it."""
+        mt5 = FakeMt5()
+        mt5.next_retcode = 10027
+        async with client(mt5) as c:
+            resp = await c.post(
+                "/place",
+                json={"order": _order_json(), "idempotency_key": "reject-key-1"},
+                headers=auth(),
+            )
+        assert resp.status_code == 422
+        assert resp.json()["kind"] == "rejected"
+        assert "10027" in resp.json()["detail"]
+
+    async def test_a_rejected_order_is_not_recorded_as_filled(self) -> None:
+        """A rejection must not populate the idempotency map, or a legitimate
+        retry would be answered with a fill that never happened."""
+        mt5 = FakeMt5()
+        mt5.next_retcode = 10027
+        body = {"order": _order_json(), "idempotency_key": "reject-key-2"}
+        async with client(mt5) as c:
+            await c.post("/place", json=body, headers=auth())
+            mt5.next_retcode = 10009
+            ok = await c.post("/place", json=body, headers=auth())
+        assert ok.status_code == 200
+        assert ok.json()["replayed"] is False
+
+    async def test_no_tick_is_unavailable(self) -> None:
+        mt5 = FakeMt5()
+        mt5.tick_available = False
+        async with client(mt5) as c:
+            resp = await c.post(
+                "/place",
+                json={"order": _order_json(), "idempotency_key": "no-tick-key"},
+                headers=auth(),
+            )
+        assert resp.status_code == 503
+        assert resp.json()["kind"] == "unavailable"
+
+
+class TestTick:
+    async def test_it_returns_bid_and_ask(self) -> None:
+        async with client(FakeMt5()) as c:
+            body = (await c.get("/tick/XAUUSD", headers=auth())).json()
+        assert body["ask"] > body["bid"]

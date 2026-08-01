@@ -85,10 +85,11 @@ filterwarnings = ["error"]
 python_version = "3.12"
 strict = true
 warn_unreachable = true
-# The bridge server runs under WINDOWS Python inside Wine. Its imports
-# (MetaTrader5, rpyc) do not and cannot resolve on the host doing the checking,
-# so type-checking it here only ever produces noise about missing modules.
-exclude = "services/broker/mt5-bridge/"
+# rpyc_server.py imports rpyc and MetaTrader5 at MODULE scope, and neither
+# resolves on the host doing the checking. bridge_server.py deliberately does
+# not - MetaTrader5 is imported inside main() - so it IS checked, which is the
+# point of having the MetaTrader calls behind one narrow surface.
+exclude = "services/broker/mt5-bridge/rpyc_server\\.py"
 
 [[tool.mypy.overrides]]
 # Third-party packages that ship no type information. pandas is imported only
