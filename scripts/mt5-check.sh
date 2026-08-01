@@ -38,6 +38,34 @@ if [[ "$state" != "running" ]]; then
 fi
 ok "container running"
 
+# IS THE TERMINAL EVEN INSTALLED? Checked before anything else, because every
+# check after this one assumes it is, and their remediation advice ("open noVNC
+# and log in") is impossible to follow when there is nothing to log into. On an
+# ARM host that advice sends you to a black screen to hunt for a window that was
+# never installed.
+if ! docker compose exec -T mt5-bridge sh -c \
+      'find /wine -name terminal64.exe 2>/dev/null | grep -q .'; then
+  arch=$(docker compose exec -T mt5-bridge uname -m 2>/dev/null | tr -d '\r\n')
+  bad "MT5 terminal is NOT installed" \
+      "Nothing to log into yet - do not bother with noVNC."
+  echo ""
+  echo "     The container can be healthy and RPyC can answer with no terminal"
+  echo "     present. That combination cannot trade anything."
+  echo ""
+  if [[ "$(uname -m)" == "arm64" || "$(uname -m)" == "aarch64" ]]; then
+    echo "     This host is $(uname -m). mt5setup.exe crashes in Wine's exception"
+    echo "     dispatch under qemu emulation (container reports ${arch:-amd64}, but"
+    echo "     the CPU underneath is ARM). It is a hard stop, not a slow step."
+    echo "     Run the bridge on an x86_64 host - see docs/MT5-BRIDGE-RUNBOOK.md."
+  else
+    echo "     Check the install logs: docker compose --profile mt5 logs mt5-bridge"
+  fi
+  echo ""
+  printf "%s%d failed%s\n\n" "$RED" "$FAIL" "$NC"
+  exit 1
+fi
+ok "MT5 terminal installed"
+
 # Everything below runs INSIDE the container: RPyC is not published to the host,
 # deliberately, because allow_all_attrs is effectively RCE.
 probe=$(docker compose exec -T mt5-bridge wine /wine/drive_c/Python311/python.exe -c "
