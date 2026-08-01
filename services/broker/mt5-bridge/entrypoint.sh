@@ -57,11 +57,31 @@ start_xvfb() {
 }
 
 start_vnc() {
-  # The one-time manual login surface. Not published to the host by compose;
-  # reach it over the compose network or an SSH tunnel.
-  x11vnc -display "${DISPLAY}" -forever -shared -nopw -quiet -bg >/dev/null 2>&1 || true
+  # The one-time manual login surface, and the single most dangerous port in
+  # the stack: it is a full desktop onto the terminal that holds the broker
+  # credentials. Anyone who reaches it can place orders, read the account, and
+  # change terminal settings - everything 8084 is locked down to prevent.
+  #
+  # This used to run with -nopw and a comment claiming compose did not publish
+  # it. Compose DID publish it, and README/.env.example invite binding it to a
+  # Tailscale address - which would have put an unauthenticated remote desktop
+  # on a live trading account onto the whole tailnet.
+  if [[ -z "${DANOS_MT5_TOKEN:-}" ]]; then
+    log "FAILED: DANOS_MT5_TOKEN is not set; refusing to start an unauthenticated VNC"
+    exit 1
+  fi
+  local pwfile="${WINEPREFIX}/.vncpasswd"
+  # The bridge token doubles as the VNC password: one secret, already generated
+  # by bootstrap.sh and already required. VNC passwords truncate at 8 chars, so
+  # this is weak auth - it is a speed bump in front of a port that should also
+  # not be exposed, not a substitute for not exposing it.
+  x11vnc -storepasswd "${DANOS_MT5_TOKEN:0:8}" "${pwfile}" >/dev/null 2>&1
+  chmod 600 "${pwfile}"
+  x11vnc -display "${DISPLAY}" -forever -shared -rfbauth "${pwfile}" \
+      -quiet -bg >/dev/null 2>&1 || true
   websockify --web=/usr/share/novnc 6080 localhost:5900 >/dev/null 2>&1 &
-  log "noVNC on :6080 (first login and AutoTrading must be done here BY HAND)"
+  log "noVNC on :6080 - password is the FIRST 8 CHARS of DANOS_MT5_TOKEN"
+  log "  (first login and AutoTrading must be done here BY HAND)"
 }
 
 bootstrap_wine() {

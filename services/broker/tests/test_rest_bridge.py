@@ -15,7 +15,7 @@ from decimal import Decimal
 import httpx
 import pytest
 from danos_broker import AccountMismatchError, BrokerError, BrokerUnavailableError
-from danos_broker.rest import Mt5RestBridge
+from danos_broker.rest import BridgeOutcomeUnknownError, Mt5RestBridge
 from danos_contracts import AssetClass, ExecutionMode, OrderType, Side
 from danos_contracts.events import OrderIntent, OrderValidated
 
@@ -304,3 +304,33 @@ class TestFlattenAll:
         fills = await b.flatten_all()
         assert len(fills) == 1
         assert fills[0].symbol == "XAUUSD"
+
+
+class TestInFlightIsNotRetried:
+    async def test_a_409_in_flight_is_neither_retried_nor_a_plain_rejection(self) -> None:
+        """409 in_flight means the outcome is UNKNOWN: another attempt with the
+        same key is mid-send. Retrying would be exactly the double-send the key
+        exists to prevent, and reporting it as a rejection would tell the desk
+        nothing was placed when something may well have been."""
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return httpx.Response(
+                409, json={"kind": "in_flight", "detail": "being placed right now"}
+            )
+
+        with pytest.raises(BridgeOutcomeUnknownError):
+            await bridge(handler).place(validated())
+        assert calls["n"] == 1, "in_flight must NOT be retried"
+
+    async def test_a_reused_key_is_not_retried_either(self) -> None:
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return httpx.Response(409, json={"kind": "key_reused", "detail": "different order"})
+
+        with pytest.raises(BrokerError):
+            await bridge(handler).place(validated())
+        assert calls["n"] == 1

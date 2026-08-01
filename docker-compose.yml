@@ -264,7 +264,13 @@ services:
     volumes:
       - mt5wine:/wine
     ports:
-      # noVNC ONLY, for the one-time manual login and enabling AutoTrading.
+      # noVNC, for the one-time manual login and enabling AutoTrading.
+      #
+      # THIS IS A FULL DESKTOP ONTO THE ACCOUNT. It is password-protected (see
+      # entrypoint.sh) but VNC passwords truncate at 8 characters, so keep it
+      # on 127.0.0.1 and reach it with `ssh -L 6080:localhost:6080` rather than
+      # binding it to a Tailscale address. Comment it out entirely once the
+      # first login is done - it is not needed again.
       #
       # 8084 IS DELIBERATELY NOT PUBLISHED. The runner reaches the bridge as
       # http://mt5-bridge:8084 on the compose network. This is least privilege

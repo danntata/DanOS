@@ -16,9 +16,12 @@ matters most would drift, and only one of them holds the mandate.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import secrets
+import threading
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -32,6 +35,12 @@ log = logging.getLogger("danos.bridge")
 MAGIC = 20260801
 TRADE_RETCODE_DONE = 10009
 IDEMPOTENCY_TTL_SECONDS = 24 * 3600
+MAX_KEY_LENGTH = 128
+MIN_KEY_LENGTH = 8
+# A ceiling on remembered fills. 24h at a 15-minute cadence over a
+# 20-symbol universe is ~2k; 10k leaves headroom without letting a
+# hostile caller grow the map without bound.
+MAX_TRACKED_FILLS = 10_000
 
 RETCODE_MEANINGS: dict[int, str] = {
     10004: "requote",
@@ -69,15 +78,37 @@ def create_bridge_app(mt5: Any, *, token: str, broker_label: str) -> FastAPI:
         msg = "the bridge refuses to serve without a token"
         raise ValueError(msg)
 
-    app = FastAPI(title="DanOS MT5 bridge", version="0.1.0")
-    # idempotency_key -> (recorded fill, monotonic timestamp)
-    fills: dict[str, tuple[dict[str, Any], float]] = {}
+    # No /docs, /redoc or /openapi.json. Those routes are added by FastAPI
+    # itself and never carried the auth dependency, so an unauthenticated
+    # scanner was handed the complete order-placing surface.
+    app = FastAPI(
+        title="DanOS MT5 bridge",
+        version="0.1.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    # idempotency_key -> (recorded fill | None, order fingerprint, timestamp).
+    # A None fill means IN FLIGHT: reserved before order_send, filled in after.
+    fills: dict[str, tuple[dict[str, Any] | None, str, float]] = {}
+    # place() is a sync def, so FastAPI runs it in the anyio threadpool - up to
+    # 40 genuinely concurrent workers. Every read-modify-write of `fills` is
+    # under this lock.
+    lock = threading.Lock()
 
     def require_token(authorization: str = Header(default="")) -> None:
         supplied = authorization.removeprefix("Bearer ").strip()
         # compare_digest, not ==: string comparison short-circuits on the first
         # differing byte and leaks the prefix through timing.
-        if not supplied or not secrets.compare_digest(supplied, token):
+        #
+        # BYTES, not str. HTTP headers are latin-1 decoded, so a single high
+        # byte produces a non-ASCII str and compare_digest raises TypeError -
+        # which is not an HTTPException, so it became a 500 with a full
+        # traceback, unauthenticated and infinitely repeatable.
+        if not supplied or not secrets.compare_digest(
+            supplied.encode("utf-8", "surrogateescape"),
+            token.encode("utf-8", "surrogateescape"),
+        ):
             # No echo of what was supplied. An error body that quotes the bad
             # token puts it in the caller's logs.
             raise HTTPException(status_code=401, detail="bad or missing bearer token")
@@ -156,17 +187,76 @@ def create_bridge_app(mt5: Any, *, token: str, broker_label: str) -> FastAPI:
     @app.post("/place", dependencies=guard)
     def place(body: dict[str, Any]) -> dict[str, Any]:
         key = str(body.get("idempotency_key", ""))
-        if len(key) < 8:
-            raise HTTPException(status_code=400, detail="idempotency_key is required")
+        if not MIN_KEY_LENGTH <= len(key) <= MAX_KEY_LENGTH:
+            # A ceiling as well as a floor: entries live 24 hours, so an
+            # unbounded key is a memory sink an unauthenticated-adjacent caller
+            # controls.
+            raise HTTPException(
+                status_code=400,
+                detail=f"idempotency_key must be {MIN_KEY_LENGTH}-{MAX_KEY_LENGTH} chars",
+            )
 
-        _expire(fills)
-        if key in fills:
-            # The caller's first attempt DID land; its reply was lost. Replaying
-            # the recorded answer is the whole reason this map exists.
-            log.warning("replaying recorded fill for key %s", key[:8])
-            return {"fill": fills[key][0], "replayed": True}
+        order = body.get("order")
+        if not isinstance(order, dict) or not isinstance(order.get("intent"), dict):
+            raise HTTPException(status_code=400, detail="order.intent is required")
+        intent = order["intent"]
+        fingerprint = _fingerprint(intent)
 
-        intent = body["order"]["intent"]
+        # RESERVE BEFORE SENDING, under the lock.
+        #
+        # The original code checked `key in fills` and wrote `fills[key]` with
+        # the blocking order_send in between. place() is a sync def, so FastAPI
+        # runs it in the threadpool and two same-key requests raced straight
+        # through the gap - two live tickets for one intent, both reporting
+        # replayed=False. That is reachable from the CLIENT'S OWN retry when a
+        # venue is slower than the client timeout, which is precisely the case
+        # the key exists for.
+        with lock:
+            _expire(fills)
+            existing = fills.get(key)
+            if existing is not None:
+                recorded, seen_fingerprint, _ = existing
+                if seen_fingerprint != fingerprint:
+                    # Same key, different order. Returning the recorded fill
+                    # would report a success for an order never sent.
+                    raise BridgeError(
+                        409,
+                        kind="key_reused",
+                        detail="that idempotency key was issued for a different order",
+                    )
+                if recorded is None:
+                    # Still in flight. NOT "not placed" - the outcome is
+                    # genuinely unknown, and saying either would be a guess.
+                    raise BridgeError(
+                        409,
+                        kind="in_flight",
+                        detail="that key is being placed right now; reconcile before retrying",
+                    )
+                log.warning("replaying recorded fill for key %s", key[:4])
+                return {"fill": recorded, "replayed": True}
+
+            if len(fills) >= MAX_TRACKED_FILLS:
+                raise _unavailable("idempotency table is full; the bridge needs a restart")
+            fills[key] = (None, fingerprint, time.monotonic())
+
+        try:
+            return _do_place(key, fingerprint, intent)
+        except BridgeError as exc:
+            with lock:
+                # A REJECTION releases the key: the venue decided, nothing is
+                # outstanding, and a later legitimate retry must be free to
+                # place. An "unavailable" from order_send returning None does
+                # NOT release it - that is the ambiguous case, and forgetting
+                # it would let the retry double-send.
+                if exc.kind == "rejected":
+                    fills.pop(key, None)
+            raise
+        except BaseException:
+            with lock:
+                fills.pop(key, None)
+            raise
+
+    def _do_place(key: str, fingerprint: str, intent: dict[str, Any]) -> dict[str, Any]:
         symbol = intent["symbol"]
         t = mt5.symbol_info_tick(symbol)
         if t is None:
@@ -217,7 +307,8 @@ def create_bridge_app(mt5: Any, *, token: str, broker_label: str) -> FastAPI:
             "mode": intent["mode"],
             "filled_at": datetime.now(UTC).isoformat(),
         }
-        fills[key] = (fill, time.monotonic())
+        with lock:
+            fills[key] = (fill, fingerprint, time.monotonic())
         return {"fill": fill, "replayed": False}
 
     @app.post("/flatten_all", dependencies=guard)
@@ -297,10 +388,24 @@ def _slippage_bps(expected: float, actual: float, *, is_buy: bool) -> float:
     return round(raw if is_buy else -raw, 4)
 
 
-def _expire(fills: dict[str, tuple[dict[str, Any], float]]) -> None:
+def _expire(fills: dict[str, tuple[dict[str, Any] | None, str, float]]) -> None:
+    """Caller MUST hold the lock. Building the key list first rather than
+    deleting while iterating: two threads listing the same expired key both
+    reached del and one raised KeyError, on the order path."""
     cutoff = time.monotonic() - IDEMPOTENCY_TTL_SECONDS
-    for key in [k for k, (_, ts) in fills.items() if ts < cutoff]:
-        del fills[key]
+    for key in [k for k, (_, _, ts) in fills.items() if ts < cutoff]:
+        fills.pop(key, None)
+
+
+def _fingerprint(intent: dict[str, Any]) -> str:
+    """Identify the ORDER a key was issued for.
+
+    Without this the map is keyed on a string alone, so a key reused for a
+    different symbol or size is answered with the recorded fill - a success
+    for an order that was never sent, which the desk then records as real.
+    """
+    canonical = json.dumps(intent, sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()[:32]
 
 
 def main() -> None:  # pragma: no cover - the in-Wine entrypoint

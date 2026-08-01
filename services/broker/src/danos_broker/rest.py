@@ -43,6 +43,17 @@ from danos_broker.wire import (
 
 log = logging.getLogger("danos.broker.rest")
 
+
+class BridgeOutcomeUnknownError(BrokerUnavailableError):
+    """The bridge could not say whether the order was placed.
+
+    A subclass of BrokerUnavailableError so existing handling still treats it
+    as a staleness condition - but a distinct type so the ONE retry in place()
+    can refuse it specifically. "Unknown" and "did not arrive" look the same
+    from the caller and mean opposite things for a retry.
+    """
+
+
 TIMEOUT = httpx.Timeout(30.0, connect=5.0)
 
 
@@ -117,7 +128,16 @@ class Mt5RestBridge:
             if isinstance(body, dict):
                 kind = str(body.get("kind", "unknown"))
             msg = f"bridge returned HTTP {resp.status_code} ({kind}) from {path}"
-            if kind == "rejected":
+            if kind == "in_flight":
+                # The outcome is genuinely UNKNOWN: another attempt with this
+                # key is mid-send. Retrying is the double-send the key exists to
+                # prevent, and calling it a rejection would tell the desk
+                # nothing was placed when something may have been. Raised as a
+                # dedicated type so `place` cannot retry it by accident.
+                raise BridgeOutcomeUnknownError(
+                    f"{msg}: another attempt is in flight, reconcile before retrying"
+                )
+            if kind in {"rejected", "key_reused"}:
                 raise BrokerError(msg)
             raise BrokerUnavailableError(msg)
 
@@ -194,6 +214,11 @@ class Mt5RestBridge:
 
         try:
             raw = await self._request("POST", "/place", body)
+        except BridgeOutcomeUnknownError:
+            # NOT retried. Deliberately re-raised ahead of the retry below,
+            # because BridgeOutcomeUnknownError subclasses BrokerUnavailableError
+            # and would otherwise be caught by it.
+            raise
         except BrokerUnavailableError:
             # ONE retry, same key. Unreachable might mean the order landed.
             log.warning("place() did not answer; retrying ONCE with the same key")

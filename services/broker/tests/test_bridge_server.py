@@ -169,3 +169,136 @@ class TestTick:
         async with client(FakeMt5()) as c:
             body = (await c.get("/tick/XAUUSD", headers=auth())).json()
         assert body["ask"] > body["bid"]
+
+
+class TestConcurrentPlaceCannotDoubleSend:
+    """Found by security review, with a working probe.
+
+    The original check-then-act had `if key in fills` and `fills[key] = ...`
+    separated by the blocking order_send. `place` is a sync def, so FastAPI
+    runs it in the threadpool - genuinely concurrent. Two same-key requests
+    both placed, both returned replayed=False, and the desk recorded one fill
+    while holding two positions.
+
+    This is reachable through the CLIENT'S OWN RETRY, not just a hostile
+    caller: a venue slower than the 30s client timeout produces a retry with
+    the same key while the first request is still inside order_send. The key
+    only helped after the first call returned, which is exactly when it was no
+    longer needed.
+    """
+
+    async def test_two_concurrent_calls_place_once(self) -> None:
+        import asyncio
+
+        mt5 = SlowFakeMt5(delay_seconds=0.3)
+        body = {"order": _order_json(), "idempotency_key": "concurrent-1234"}
+
+        async with client(mt5) as c:
+            first, second = await asyncio.gather(
+                c.post("/place", json=body, headers=auth()),
+                c.post("/place", json=body, headers=auth()),
+                return_exceptions=False,
+            )
+
+        assert mt5.order_send_calls == 1, (
+            f"THE RACE: {mt5.order_send_calls} orders placed for one intent"
+        )
+        statuses = sorted([first.status_code, second.status_code])
+        # One wins with a fill; the other is told the outcome is UNKNOWN rather
+        # than being handed a fill it did not cause or a false "not placed".
+        assert statuses == [200, 409], statuses
+
+    async def test_the_loser_is_told_the_outcome_is_unknown(self) -> None:
+        import asyncio
+
+        mt5 = SlowFakeMt5(delay_seconds=0.3)
+        body = {"order": _order_json(), "idempotency_key": "concurrent-5678"}
+
+        async with client(mt5) as c:
+            results = await asyncio.gather(
+                c.post("/place", json=body, headers=auth()),
+                c.post("/place", json=body, headers=auth()),
+            )
+
+        conflict = next(r for r in results if r.status_code == 409)
+        assert conflict.json()["kind"] == "in_flight"
+
+
+class TestKeyIsBoundToItsOrder:
+    async def test_reusing_a_key_for_a_different_order_is_refused(self) -> None:
+        """A replay returns a recorded fill. If the key is not bound to the
+        order it was issued for, a key reused for a different symbol gets a
+        success for an order that was never sent - and the desk records it."""
+        mt5 = FakeMt5()
+        first = {"order": _order_json(), "idempotency_key": "bound-key-1234"}
+        other = _order_json()
+        other["intent"]["symbol"] = "EURUSD"
+        second = {"order": other, "idempotency_key": "bound-key-1234"}
+
+        async with client(mt5) as c:
+            assert (await c.post("/place", json=first, headers=auth())).status_code == 200
+            clash = await c.post("/place", json=second, headers=auth())
+
+        assert clash.status_code == 409
+        assert mt5.order_send_calls == 1
+
+
+class TestTheDocsAreNotPublic:
+    async def test_openapi_is_not_served(self) -> None:
+        """An unauthenticated scanner should not be handed the full
+        order-placing surface."""
+        async with client(FakeMt5()) as c:
+            for path in ("/openapi.json", "/docs", "/redoc"):
+                assert (await c.get(path)).status_code == 404, path
+
+
+class TestMalformedAuthDoesNotCrash:
+    async def test_a_non_ascii_bearer_is_401_not_500(self) -> None:
+        """HTTP headers are latin-1 decoded, so one high byte produced a str
+        compare_digest refuses, raising TypeError - a 500 with a full traceback
+        per request, unauthenticated and infinitely repeatable. On the DanOS
+        side a 500 maps to BrokerUnavailableError, so an unauthenticated caller
+        could push the desk toward demotion."""
+        # Raw BYTES: httpx refuses to ascii-encode a non-ASCII header value, but
+        # a socket-level client sends the byte happily and the server decodes it
+        # latin-1. That is the path that produced the 500.
+        async with client(FakeMt5()) as c:
+            resp = await c.get("/health", headers={b"Authorization": b"Bearer \xe9\xe9\xe9"})
+        assert resp.status_code == 401
+
+
+class TestKeyLengthIsBounded:
+    async def test_an_enormous_key_is_refused(self) -> None:
+        """The floor was 8 with no ceiling, and entries live 24 hours."""
+        async with client(FakeMt5()) as c:
+            resp = await c.post(
+                "/place",
+                json={"order": _order_json(), "idempotency_key": "x" * 200_000},
+                headers=auth(),
+            )
+        assert resp.status_code == 400
+
+
+class SlowFakeMt5(FakeMt5):
+    """order_send that blocks, so the race window is real and reproducible."""
+
+    def __init__(self, *, delay_seconds: float) -> None:
+        super().__init__()
+        self._delay = delay_seconds
+        self._ticket = 1000
+
+    def order_send(self, request: dict[str, Any]) -> Any:
+        import time as _time
+
+        self.order_send_calls += 1
+        self.sent.append(request)
+        _time.sleep(self._delay)
+        self._ticket += 1
+        from fakes import FakeObj
+
+        return FakeObj(
+            retcode=self.next_retcode,
+            price=request.get("price", 3350.5),
+            volume=request.get("volume", 0.1),
+            order=self._ticket,
+        )
