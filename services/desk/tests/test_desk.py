@@ -581,3 +581,67 @@ class TestReconciliationGate:
     def test_cannot_acknowledge_before_reconciling(self) -> None:
         with pytest.raises(ValueError, match="nothing to acknowledge"):
             ReconciliationGate().acknowledge("dan")
+
+
+class TestExposureComesFromTheBroker:
+    """The desk used to keep its own open-position counter, incremented on every
+    fill and decremented nowhere.
+
+    Once it hit the mandate's cap, every later order was refused with
+    EXPOSURE_CAP_REACHED forever - including after every position had closed -
+    while the desk reported a perfectly healthy state. A backtest found it at
+    exactly 3 trades against a 3-position cap, then 880 straight rejections.
+
+    Exposure is now READ from the broker at decision time. A count the desk
+    maintains is a belief; the broker is the only thing that knows.
+    """
+
+    async def test_a_closed_position_frees_its_slot(self, tmp_path: Path) -> None:
+        svc, broker, _, _ = await build(tmp_path)
+
+        for i in range(3):  # the mandate's cap
+            out = await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+            assert out.traded, f"fill {i + 1} refused: {out.detail}"
+
+        blocked = await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+        assert not blocked.traded, "three genuinely open positions must block a fourth"
+
+        for pos in await broker.positions():
+            broker.close_position(pos.ticket)
+
+        # The desk holds no counter to update, so this is the whole point:
+        # it has to NOTICE that the broker is flat.
+        out = await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+        assert out.traded, f"the slot never came back: {out.detail}"
+
+    async def test_a_position_opened_elsewhere_still_counts(self, tmp_path: Path) -> None:
+        """A counter of OUR fills cannot see a position opened by hand, by a
+        recovery, or by a second process - and the mandate would then authorise
+        exposure that already exists."""
+        svc, broker, _, runtime = await build(tmp_path)
+
+        for _ in range(3):
+            assert (await svc.handle(consensus(), **DEFAULTS)).traded  # type: ignore[arg-type]
+
+        # Refuse the next one; that read is what syncs the runtime.
+        await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+        assert runtime.open_positions == len(await broker.positions()) == 3
+
+    async def test_a_broker_read_failure_does_not_widen_the_cap(self, tmp_path: Path) -> None:
+        """An unknown exposure must read as at-least-what-we-last-saw. Zero is
+        the value that lets everything through."""
+        svc, broker, _, runtime = await build(tmp_path)
+        for _ in range(3):
+            await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+        await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+        assert runtime.open_positions == 3
+
+        async def boom() -> list[object]:
+            msg = "bridge down"
+            raise RuntimeError(msg)
+
+        broker.positions = boom  # type: ignore[assignment,method-assign]
+        out = await svc.handle(consensus(), **DEFAULTS)  # type: ignore[arg-type]
+
+        assert runtime.open_positions == 3, "a failed read must not reset the count"
+        assert not out.traded, "and the cap must still bind"

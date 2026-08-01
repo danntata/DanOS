@@ -79,6 +79,30 @@ class _OpenPosition:
     opened_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class ClosedTrade:
+    """One round trip. Recorded individually because the numbers that decide
+    whether a strategy is survivable - max drawdown, expectancy, the longest
+    losing streak - cannot be reconstructed from aggregates.
+
+    A strategy with a 70% win rate and one catastrophic loss is a losing
+    strategy, and a summary that only reports win rate says it is a good one.
+    """
+
+    symbol: str
+    side: Side
+    volume: Decimal
+    open_price: Decimal
+    close_price: Decimal
+    pnl: Decimal
+    reason: str
+    balance_after: Decimal
+
+    @property
+    def won(self) -> bool:
+        return self.pnl > 0
+
+
 @dataclass
 class ReplayStats:
     """What the harness is actually for: counting, not narrating."""
@@ -89,6 +113,7 @@ class ReplayStats:
     bars_replayed: int = 0
     realised_pnl: Decimal = Decimal(0)
     slippage_samples: list[float] = field(default_factory=list)
+    trades: list[ClosedTrade] = field(default_factory=list)
 
     @property
     def median_slippage_bps(self) -> float:
@@ -154,6 +179,34 @@ class ReplayBroker:
         tape = self._tape.get(symbol, [])
         return tape[idx + 1] if idx + 1 < len(tape) else None
 
+    def close_position(self, ticket: str, price: Decimal | None = None) -> None:
+        """Close a position at the current bar, or at an explicit price.
+
+        Public because a harness legitimately needs to flatten - end of tape,
+        end of session, a test proving the desk notices a freed slot. Routed
+        through the same `_close` as a stop or target so the trade is recorded
+        identically; a separate path would produce trades the metrics never saw.
+        """
+        pos = self._positions.get(ticket)
+        if pos is None:
+            msg = f"no open position {ticket}"
+            raise BrokerError(msg)
+        at = price if price is not None else self._current_price(pos.symbol)
+        self._close(ticket, at, "manual")
+
+    def _current_price(self, symbol: str) -> Decimal:
+        bars = self._tape.get(symbol, [])
+        idx = min(self._cursor.get(symbol, 0), len(bars) - 1)
+        if idx < 0 or not bars:
+            msg = f"{symbol}: no tape to price against"
+            raise BrokerError(msg)
+        return bars[idx].close
+
+    def symbols(self) -> list[str]:
+        """Which symbols have a tape loaded. The backtest harness advances each
+        of them in lockstep with its own window."""
+        return list(self._tape)
+
     def advance(self, symbol: str) -> Candle | None:
         """Step one bar and settle anything the new bar touched."""
         idx = self._cursor.get(symbol, 0)
@@ -200,6 +253,18 @@ class ReplayBroker:
             self.stats.stops_hit += 1
         else:
             self.stats.targets_hit += 1
+        self.stats.trades.append(
+            ClosedTrade(
+                symbol=pos.symbol,
+                side=pos.side,
+                volume=pos.volume,
+                open_price=pos.open_price,
+                close_price=price,
+                pnl=pnl,
+                reason=reason,
+                balance_after=self._balance,
+            )
+        )
         log.debug("replay close %s %s @ %s pnl=%s", ticket, reason, price, pnl)
 
     # ── BrokerAdapter ───────────────────────────────────────────────────────

@@ -165,6 +165,20 @@ class DeskService:
                 detail=consensus.veto_reason or "narrative and quantitative disagree",
             )
 
+        # 4b. Refresh what we actually hold, FROM THE BROKER.
+        #
+        # The desk used to keep its own `open_positions` counter, incremented
+        # on every fill and decremented nowhere. Once it reached the mandate's
+        # cap the desk refused every subsequent order with EXPOSURE_CAP_REACHED
+        # forever - including after every position had closed - while reporting
+        # a completely healthy state. A backtest found it at exactly 3 trades
+        # against a 3-position cap, then 880 consecutive rejections.
+        #
+        # A count the desk maintains is a BELIEF. The broker is the only thing
+        # that knows, which is the same argument the reconciliation gate is
+        # built on, applied one level down.
+        await self._refresh_exposure()
+
         # 5. Size. Dispersion first, mandate second, and the SMALLER wins.
         volume = self._size(consensus, dispersion)
         if volume <= 0:
@@ -240,7 +254,9 @@ class DeskService:
             return CycleOutcome(detail=f"broker rejected: {exc}")
 
         self.runtime.orders_last_hour += 1
-        self.runtime.open_positions += 1
+        # open_positions is NOT incremented here. It is read from the broker at
+        # the top of the next cycle - see _refresh_exposure. Maintaining it here
+        # is what produced a counter that only ever went up.
         self.runtime.recent_slippage_bps.append(fill.slippage_bps)
         await self._publish(FILL_STREAM, fill, trace)
 
@@ -273,6 +289,22 @@ class DeskService:
             msg = f"{consensus.symbol}: consensus carried no stop; refusing to invent one"
             raise ValueError(msg)
         return consensus.suggested_stop
+
+    async def _refresh_exposure(self) -> None:
+        """Read open positions and notional exposure from the broker.
+
+        A failure here does NOT silently fall back to the stale counter: an
+        unknown exposure must read as at-least-what-we-last-saw, never as zero,
+        because zero is the value that lets everything through.
+        """
+        try:
+            positions = await self._broker.positions()
+        except Exception:  # noqa: BLE001 - a read failure must not widen the cap
+            log.exception("could not read positions; keeping the last known exposure")
+            return
+
+        self.runtime.open_positions = len(positions)
+        self.runtime.open_exposure = sum((p.open_price * p.volume for p in positions), Decimal(0))
 
     def _desk_state(self, forecast_age_seconds: float) -> DeskState:
         r = self.runtime
