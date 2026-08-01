@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from danos_contracts import Envelope, HealthState, new_trace
-from danos_contracts.events import MarketStale, SystemHealth
+from danos_contracts.events import KronosForecast, MarketStale, SystemHealth
 from danos_data.ports import SnapshotBus, SnapshotStore
 
 from danos_forecast.forecaster import Forecaster, ForecastError
@@ -110,6 +110,14 @@ class ForecastService:
         # distinguishable at a glance.
         self._last_good: dict[str, datetime] = {}
 
+    async def forecaster_ready(self) -> bool:
+        """Whether the model is loaded and a forecast would actually run.
+
+        Distinct from "the process is up". Conflating them lets a container
+        accept work it cannot do.
+        """
+        return await self._forecaster.ready()
+
     async def run_cycle(
         self, specs: Sequence[ForecastSpec], now: datetime | None = None
     ) -> CycleResult:
@@ -122,7 +130,22 @@ class ForecastService:
         await self._emit_health(result.health, f"cycle: {result.published} forecast")
         return result
 
-    async def _run_symbol(self, spec: ForecastSpec, ts: datetime, result: CycleResult) -> None:
+    async def forecast_one(
+        self, spec: ForecastSpec, now: datetime | None = None
+    ) -> KronosForecast | None:
+        """One symbol. Returns the published event, or None if it went stale.
+
+        The HTTP surface and the batch cycle go through the SAME path, so a
+        forecast requested over HTTP is audited, counted toward the staleness
+        streak, and published to the bus exactly like a scheduled one. A second
+        code path here would be a second set of rules about when a forecast is
+        trustworthy.
+        """
+        return await self._run_symbol(spec, now or datetime.now(UTC), CycleResult())
+
+    async def _run_symbol(
+        self, spec: ForecastSpec, ts: datetime, result: CycleResult
+    ) -> KronosForecast | None:
         trace_id = new_trace()
 
         try:
@@ -131,13 +154,13 @@ class ForecastService:
             await self._handle_stale(
                 spec, trace_id, f"snapshot {spec.snapshot_id} unreadable: {exc}", ts, result
             )
-            return
+            return None
 
         if not candles:
             await self._handle_stale(
                 spec, trace_id, f"snapshot {spec.snapshot_id} held no bars", ts, result
             )
-            return
+            return None
 
         try:
             forecast = await self._forecaster.forecast(
@@ -151,21 +174,19 @@ class ForecastService:
             # surface as staleness, because a fabricated one would be sized and
             # traded exactly like a real one.
             await self._handle_stale(spec, trace_id, str(exc), ts, result)
-            return
+            return None
 
         result.forecast += 1
         self._consecutive_failures.pop(spec.symbol, None)
         self._last_good[spec.symbol] = ts
 
+        event = forecast.to_event(snapshot_id=spec.snapshot_id)
         await self._bus.publish(
             FORECAST_STREAM,
-            Envelope.wrap(
-                forecast.to_event(snapshot_id=spec.snapshot_id),
-                trace_id=trace_id,
-                producer=PRODUCER,
-            ),
+            Envelope.wrap(event, trace_id=trace_id, producer=PRODUCER),
         )
         result.published += 1
+        return event
 
     async def _handle_stale(
         self,

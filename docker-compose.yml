@@ -125,6 +125,72 @@ services:
       resources:
         limits: { memory: 256M }
 
+  forecast:
+    <<: [*restart, *logging]
+    profiles: [full]
+    build:
+      context: .
+      dockerfile: services/forecast/Dockerfile
+    environment:
+      DANOS_DB_URL: postgresql://${DANOS_DB_USER:-danos}:${DANOS_DB_PASSWORD}@timescale:5432/${DANOS_DB_NAME:-danos}
+      DANOS_REDIS_URL: redis://redis:6379/0
+      DANOS_KRONOS_MODEL: ${DANOS_KRONOS_MODEL:-NeoQuasar/Kronos-mini}
+      # Opt-in stub, never a fallback: a container that silently serves
+      # synthetic forecasts would report excellent numbers for a model that is
+      # not there.
+      DANOS_USE_FAKE_FORECASTER: ${DANOS_USE_FAKE_FORECASTER:-}
+    volumes:
+      # Weights survive a rebuild, so the download happens once and visibly.
+      - models:/models
+    depends_on:
+      timescale: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      # /ready, NOT /health. The model takes a while to load, and a container
+      # that accepts requests it cannot serve just moves the failure downstream.
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8083/ready').status==200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 180s
+    deploy:
+      resources:
+        limits: { memory: 3G }
+
+  runner:
+    <<: [*restart, *logging]
+    profiles: [full]
+    build:
+      context: .
+      dockerfile: services/runner/Dockerfile
+    environment:
+      DANOS_DB_URL: postgresql://${DANOS_DB_USER:-danos}:${DANOS_DB_PASSWORD}@timescale:5432/${DANOS_DB_NAME:-danos}
+      DANOS_REDIS_URL: redis://redis:6379/0
+      DANOS_FORECAST_URL: http://forecast:8083
+      DANOS_MASTER_KEY_FILE: /run/secrets/master.key
+      DANOS_UNIVERSE: ${DANOS_UNIVERSE:?set in .env, e.g. XAUUSD:5m,EURUSD:5m}
+      DANOS_CADENCE_SECONDS: ${DANOS_CADENCE_SECONDS:-900}
+      # SHADOW by default. Promotion is a deliberate act, never a default.
+      DANOS_MODE: ${DANOS_MODE:-shadow}
+      DANOS_TOKEN_CAP_USD: ${DANOS_TOKEN_CAP_USD:-1.00}
+      DANOS_USE_FAKE_PROVIDER: ${DANOS_USE_FAKE_PROVIDER:-}
+    volumes:
+      - ${DANOS_MASTER_KEY_PATH:-./secrets/master.key}:/run/secrets/master.key:ro
+      - ./data/vault:/data/vault:ro
+      - ./data/runtime:/data/runtime
+    depends_on:
+      timescale: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      forecast: { condition: service_healthy }
+    # Same uid as the vault: a 0600 master key cannot be read by an unrelated
+    # container uid, and loosening it would defeat the vault's own check.
+    user: "${DANOS_UID:-1000}:${DANOS_GID:-1000}"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    deploy:
+      resources:
+        limits: { memory: 512M }
+
   dashboard:
     <<: [*restart, *logging]
     build:
@@ -205,6 +271,7 @@ services:
         limits: { memory: 1500M }
 
 volumes:
+  models:
   pgdata:
   redisdata:
   ollama:

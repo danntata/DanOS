@@ -1,0 +1,391 @@
+"""The tick, and the clock that drives it.
+
+The property under test throughout: A TICK THAT COULD NOT DO ITS WORK MUST NOT
+LOOK LIKE A TICK THAT FOUND NOTHING TO DO. Those two produce identical numbers
+(0 trades) and mean opposite things.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from danos_broker import ReplayBroker, ReplayCosts
+from danos_contracts import (
+    AssetClass,
+    ExecutionMode,
+    Mandate,
+    SymbolRule,
+)
+from danos_contracts.events import KronosForecast
+from danos_data.ports import FakeBus, FakeStore
+from danos_data.providers import Candle, FakeProvider
+from danos_data.service import DataService, SymbolSpec
+from danos_decision import FakeCouncil, ModelPricing, RankingPolicy, TokenGovernor
+from danos_desk import (
+    DemotionThresholds,
+    DeskBelief,
+    DeskRuntime,
+    DeskService,
+    ModeWAL,
+    ReconciliationGate,
+    reconcile,
+)
+from danos_runner import (
+    ForecastUnavailable,
+    Pipeline,
+    PipelineConfig,
+    Scheduler,
+    TickResult,
+)
+
+# A Wednesday during the London/NY overlap: unambiguously open.
+OPEN = datetime(2026, 7, 15, 14, 0, tzinfo=UTC)
+MAX_DISPERSION = 0.10
+
+
+def tape(n: int = 60) -> list[Candle]:
+    px, d = Decimal("3350"), Decimal("0.5")
+    return [
+        Candle(
+            ts=OPEN - timedelta(minutes=5 * (n - i)),
+            open=px + d * i,
+            high=px + d * i + 3,
+            low=px + d * i - 3,
+            close=px + d * i,
+            volume=Decimal(100),
+        )
+        for i in range(n)
+    ]
+
+
+def forecast_for(symbol: str, snapshot_id: str, *, prob_up: float = 0.90) -> KronosForecast:
+    return KronosForecast(
+        snapshot_id=snapshot_id,
+        symbol=symbol,
+        model="kronos-mini",
+        horizon_bars=12,
+        sample_count=30,
+        p10=Decimal(3340),
+        p50=Decimal(3355),
+        p90=Decimal(3370),
+        low_p05=Decimal(3335),
+        high_p95=Decimal(3375),
+        direction_prob_up=prob_up,
+        expected_move_pct=1.0,
+        dispersion=0.02,
+        edge_score=abs(prob_up - 0.5) * 2,
+        latency_ms=300,
+    )
+
+
+class StubForecastClient:
+    """Answers for every symbol unless told to fail."""
+
+    def __init__(self, *, fail_symbols: set[str] | None = None, fail_all: bool = False) -> None:
+        self.fail_symbols = fail_symbols or set()
+        self.fail_all = fail_all
+        self.calls: list[str] = []
+
+    async def forecast(
+        self,
+        *,
+        snapshot_id: str,
+        symbol: str,
+        timeframe: str,
+        horizon_bars: int,
+        sample_count: int,
+    ) -> KronosForecast:
+        self.calls.append(symbol)
+        if self.fail_all or symbol in self.fail_symbols:
+            msg = f"{symbol}: forecast service returned HTTP 503"
+            raise ForecastUnavailable(msg)
+        return forecast_for(symbol, snapshot_id)
+
+
+def mandate() -> Mandate:
+    return Mandate(
+        version=1,
+        expires_at=datetime.now(UTC) + timedelta(days=30),
+        symbols=[
+            SymbolRule(symbol="XAUUSD", asset_class=AssetClass.METAL, max_volume=Decimal("0.50")),
+            SymbolRule(symbol="EURUSD", asset_class=AssetClass.FX, max_volume=Decimal("0.50")),
+        ],
+        max_risk_pct_per_trade=5.0,
+        daily_loss_cap=Decimal(500),
+        max_open_exposure=Decimal(50_000),
+        max_open_positions=5,
+        max_orders_per_hour=20,
+        drawdown_ceiling_pct=10.0,
+        accept_kronos_only=True,
+    )
+
+
+async def build(
+    tmp_path: Path,
+    *,
+    symbols: tuple[str, ...] = ("XAUUSD",),
+    client: StubForecastClient | None = None,
+    provider: FakeProvider | None = None,
+) -> tuple[Pipeline, FakeBus, ReplayBroker, StubForecastClient]:
+    store, bus = FakeStore(), FakeBus()
+    prov = provider or FakeProvider({(s, "5m"): tape() for s in symbols})
+
+    data = DataService(
+        provider=prov,
+        store=store,
+        bus=bus,
+        universe=[SymbolSpec(symbol=s, timeframe="5m", venue="test") for s in symbols],
+    )
+
+    broker = ReplayBroker(
+        expected_login="REPLAY",
+        default_costs=ReplayCosts(spread_points=Decimal("0.30"), commission_per_lot=Decimal(7)),
+    )
+    for s in symbols:
+        broker.load_tape(s, tape())
+    await broker.connect()
+
+    gate = ReconciliationGate()
+    gate.record(
+        await reconcile(broker, DeskBelief(positions=(), balance=None), trigger="desk_start")
+    )
+    desk = DeskService(
+        broker=broker,
+        bus=bus,
+        mandate=mandate(),
+        runtime=DeskRuntime(
+            mode=ExecutionMode.DEMO, equity=Decimal(10_000), peak_equity=Decimal(10_000)
+        ),
+        gate=gate,
+        wal=ModeWAL(tmp_path / "mode.json"),
+        thresholds=DemotionThresholds(
+            daily_loss_cap=Decimal(500),
+            drawdown_ceiling_pct=10.0,
+            slippage_baseline_bps=3.0,
+            max_forecast_age_seconds=900.0,
+        ),
+        max_dispersion=MAX_DISPERSION,
+    )
+
+    fc = client or StubForecastClient()
+    pipeline = Pipeline(
+        data=data,
+        forecaster=fc,
+        desk=desk,
+        governor=TokenGovernor(
+            pricing=ModelPricing(input_per_mtok=Decimal(3), output_per_mtok=Decimal(15)),
+            hard_cap_usd_per_day=Decimal("1.00"),
+            per_debate_ceiling_usd=Decimal("0.30"),
+            typical_debate_cost_usd=Decimal("0.05"),
+        ),
+        council=FakeCouncil(),
+        config=PipelineConfig(
+            max_dispersion=MAX_DISPERSION,
+            ranking=RankingPolicy(min_edge_score=0.0, max_debates_per_cycle=5),
+        ),
+    )
+    return pipeline, bus, broker, fc
+
+
+class TestTheTickRunsEndToEnd:
+    async def test_bars_reach_the_broker(self, tmp_path: Path) -> None:
+        """The claim this whole module exists to make: the parts compose when
+        something actually calls them."""
+        pipeline, bus, broker, _ = await build(tmp_path)
+        result = await pipeline.tick(OPEN)
+
+        assert result.completed, result.summary()
+        assert result.snapshots == 1
+        assert result.forecasts == 1
+        assert result.consensus == 1
+        assert result.traded + result.refused == 1
+
+    async def test_every_stage_leaves_an_audit_trail(self, tmp_path: Path) -> None:
+        pipeline, bus, _, _ = await build(tmp_path)
+        await pipeline.tick(OPEN)
+
+        streams = {s for s, _ in bus.published}
+        assert "market.snapshot.v1" in streams
+        assert any(s.startswith("order.") for s in streams), "the desk's decision is recorded"
+
+    async def test_multiple_symbols_all_flow(self, tmp_path: Path) -> None:
+        pipeline, _, _, fc = await build(tmp_path, symbols=("XAUUSD", "EURUSD"))
+        result = await pipeline.tick(OPEN)
+        assert result.snapshots == 2
+        assert sorted(fc.calls) == ["EURUSD", "XAUUSD"]
+
+
+class TestABrokenStageIsNotAQuietMarket:
+    async def test_one_failing_symbol_is_stale_not_dropped(self, tmp_path: Path) -> None:
+        pipeline, _, _, _ = await build(
+            tmp_path,
+            symbols=("XAUUSD", "EURUSD"),
+            client=StubForecastClient(fail_symbols={"EURUSD"}),
+        )
+        result = await pipeline.tick(OPEN)
+
+        assert result.completed
+        assert result.forecasts == 1
+        assert "EURUSD" in result.stale_symbols, "a failed symbol must be NAMED"
+
+    async def test_every_symbol_failing_abandons_the_tick(self, tmp_path: Path) -> None:
+        """A broken forecaster must not produce a serene '0 decisions' that
+        reads identically to a calm market."""
+        pipeline, _, broker, _ = await build(tmp_path, client=StubForecastClient(fail_all=True))
+        result = await pipeline.tick(OPEN)
+
+        assert not result.completed
+        assert result.abandoned_at == "forecast"
+        assert "ABANDONED" in result.summary()
+        assert broker.stats.orders_placed == 0
+
+    async def test_no_snapshots_abandons_before_forecasting(self, tmp_path: Path) -> None:
+        """Forecasting a window that was never written would produce a
+        confident number about nothing."""
+        pipeline, _, _, fc = await build(tmp_path, provider=FakeProvider({}))
+        result = await pipeline.tick(OPEN)
+
+        assert not result.completed
+        assert result.abandoned_at == "data"
+        assert fc.calls == [], "nothing may be forecast when nothing was stored"
+
+    async def test_a_closed_market_is_abandoned_not_failed(self, tmp_path: Path) -> None:
+        pipeline, _, broker, _ = await build(tmp_path)
+        saturday = datetime(2026, 7, 18, 6, 0, tzinfo=UTC)
+        result = await pipeline.tick(saturday)
+
+        assert not result.completed
+        assert "market closed" in " ".join(result.notes)
+        assert broker.stats.orders_placed == 0
+
+
+class TestOrderingIsPreserved:
+    async def test_the_desk_never_sees_a_vetoed_consensus(self, tmp_path: Path) -> None:
+        """The divergence rule already decided and already recorded it.
+        Re-submitting would ask the mandate to re-refuse a settled question."""
+        from danos_decision import ContraryCouncil
+
+        pipeline, _, broker, _ = await build(tmp_path)
+        pipeline._council = ContraryCouncil()  # noqa: SLF001
+
+        result = await pipeline.tick(OPEN)
+        assert result.refused >= 1
+        assert broker.stats.orders_placed == 0
+
+
+class TestScheduler:
+    async def _noop(self) -> TickResult:
+        return TickResult(started_at=OPEN)
+
+    async def test_it_runs_the_requested_number_of_ticks(self) -> None:
+        calls = []
+
+        async def tick() -> TickResult:
+            calls.append(1)
+            return TickResult(started_at=OPEN)
+
+        sched = Scheduler(tick, cadence_seconds=900, respect_sessions=False, sleeper=self._instant)
+        stats = await sched.run(max_passes=3)
+        assert len(calls) == 3
+        assert stats.ticks == 3
+
+    async def test_a_raising_tick_does_not_kill_the_loop(self) -> None:
+        """One bad cycle is a bad cycle, not a dead desk."""
+        n = 0
+
+        async def tick() -> TickResult:
+            nonlocal n
+            n += 1
+            if n == 2:
+                msg = "provider exploded"
+                raise RuntimeError(msg)
+            return TickResult(started_at=OPEN)
+
+        sched = Scheduler(tick, cadence_seconds=900, respect_sessions=False, sleeper=self._instant)
+        stats = await sched.run(max_passes=4)
+
+        assert stats.ticks == 4, "the loop kept going"
+        assert stats.failures == 1
+        assert stats.consecutive_failures == 0, "a later success resets the streak"
+        assert "RAISED RuntimeError" in " ".join(stats.history)
+
+    async def test_consecutive_failures_are_tracked_for_escalation(self) -> None:
+        """A loop that fails silently every tick forever looks exactly like a
+        loop that is working."""
+
+        async def always_fails() -> TickResult:
+            msg = "still broken"
+            raise RuntimeError(msg)
+
+        sched = Scheduler(
+            always_fails, cadence_seconds=900, respect_sessions=False, sleeper=self._instant
+        )
+        stats = await sched.run(max_passes=4)
+        assert stats.consecutive_failures == 4
+        assert stats.last_error is not None
+
+    async def test_an_overrunning_tick_is_not_queued(self) -> None:
+        """A backlog of stale ticks is worse than a skipped one: it has the
+        desk acting on windows that closed twenty minutes ago."""
+        slept: list[float] = []
+        clock = {"t": OPEN}
+
+        async def slow_tick() -> TickResult:
+            clock["t"] += timedelta(seconds=1000)  # longer than the cadence
+            return TickResult(started_at=OPEN)
+
+        async def sleeper(s: float) -> None:
+            slept.append(s)
+
+        sched = Scheduler(
+            slow_tick,
+            cadence_seconds=900,
+            respect_sessions=False,
+            sleeper=sleeper,
+            clock=lambda: clock["t"],
+        )
+        stats = await sched.run(max_passes=2)
+
+        assert stats.overruns == 2
+        assert slept == [], "an overrunning tick must not sleep before the next"
+
+    async def test_a_closed_market_sleeps_instead_of_ticking(self) -> None:
+        calls = []
+
+        async def tick() -> TickResult:
+            calls.append(1)
+            return TickResult(started_at=OPEN)
+
+        saturday = datetime(2026, 7, 18, 6, 0, tzinfo=UTC)
+        sched = Scheduler(
+            tick,
+            cadence_seconds=900,
+            respect_sessions=True,
+            sleeper=self._instant,
+            clock=lambda: saturday,
+        )
+        # This is the case that used to hang: the closed-market branch never
+        # increments the tick count, so a tick-based bound never fired.
+        stats = await sched.run(max_passes=5)
+
+        assert calls == [], "a closed market must not tick"
+        assert stats.skipped_closed == 5
+
+    async def test_stop_is_honoured(self) -> None:
+        sched = Scheduler(
+            self._noop, cadence_seconds=900, respect_sessions=False, sleeper=self._instant
+        )
+        sched.request_stop()
+        stats = await sched.run(max_passes=10)
+        assert stats.ticks == 0, "a stop before the first tick runs nothing"
+
+    def test_a_zero_cadence_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="cadence_seconds"):
+            Scheduler(self._noop, cadence_seconds=0)
+
+    # ── helpers ─────────────────────────────────────────────────────────────
+    async def _instant(self, seconds: float) -> None:
+        return

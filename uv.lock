@@ -13,6 +13,7 @@ members = [
     "danos-decision",
     "danos-desk",
     "danos-forecast",
+    "danos-runner",
     "danos-slk",
 ]
 
@@ -178,6 +179,7 @@ dependencies = [
     { name = "danos-decision" },
     { name = "danos-desk" },
     { name = "danos-forecast" },
+    { name = "danos-runner" },
 ]
 
 [package.dev-dependencies]
@@ -201,6 +203,7 @@ requires-dist = [
     { name = "danos-decision", editable = "services/decision" },
     { name = "danos-desk", editable = "services/desk" },
     { name = "danos-forecast", editable = "services/forecast" },
+    { name = "danos-runner", editable = "services/runner" },
 ]
 
 [package.metadata.requires-dev]
@@ -346,12 +349,41 @@ source = { editable = "services/forecast" }
 dependencies = [
     { name = "danos-contracts" },
     { name = "danos-data" },
+    { name = "fastapi" },
+    { name = "uvicorn", extra = ["standard"] },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "danos-contracts", editable = "packages/contracts" },
     { name = "danos-data", editable = "services/data" },
+    { name = "fastapi", specifier = ">=0.115" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
+]
+
+[[package]]
+name = "danos-runner"
+version = "0.1.0"
+source = { editable = "services/runner" }
+dependencies = [
+    { name = "danos-broker" },
+    { name = "danos-config" },
+    { name = "danos-contracts" },
+    { name = "danos-data" },
+    { name = "danos-decision" },
+    { name = "danos-desk" },
+    { name = "httpx" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "danos-broker", editable = "services/broker" },
+    { name = "danos-config", editable = "services/config" },
+    { name = "danos-contracts", editable = "packages/contracts" },
+    { name = "danos-data", editable = "services/data" },
+    { name = "danos-decision", editable = "services/decision" },
+    { name = "danos-desk", editable = "services/desk" },
+    { name = "httpx", specifier = ">=0.27" },
 ]
 
 [[package]]

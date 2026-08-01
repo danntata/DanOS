@@ -1,0 +1,24 @@
+[project]
+name = "danos-runner"
+version = "0.1.0"
+description = "DanOS runner: the tick that drives data -> forecast -> decision -> desk"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "danos-contracts",
+    "danos-data",
+    "danos-decision",
+    "danos-desk",
+    "danos-broker",
+    "danos-config",
+    "httpx>=0.27",
+]
+
+# NOTE: danos-forecast is deliberately NOT a dependency. The runner talks to the
+# forecast service over HTTP precisely so it does not carry torch.
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/danos_runner"]

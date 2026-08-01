@@ -1,0 +1,252 @@
+"""Runner entrypoint: wire the real adapters, then hand the clock the tick.
+
+WHAT THIS REFUSES TO START WITHOUT, and why each one is fatal rather than a
+warning:
+
+    DANOS_DB_URL        no store means no snapshot to point at
+    DANOS_UNIVERSE      an empty universe would tick forever doing nothing and
+                        report perfect health while doing it
+    a reconciled desk   the gate starts CLOSED; trading before we know what the
+                        broker thinks we hold is how you double a position
+
+Everything optional degrades LOUDLY instead: no council configured means
+kronos-only consensus and a log line saying so, not a quiet half-decision.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import signal
+import sys
+from decimal import Decimal
+from pathlib import Path
+
+from danos_broker import ReplayBroker, ReplayCosts
+from danos_contracts import ExecutionMode, Mandate
+from danos_data.bus import AuditedBus, RedisBus
+from danos_data.service import DataService, SymbolSpec
+from danos_data.store import TimescaleStore
+from danos_decision import ModelPricing, RankingPolicy, TokenGovernor
+from danos_decision.council import Council
+from danos_decision.llm import LlmCouncil, load_llm_config
+from danos_desk import (
+    DemotionThresholds,
+    DeskBelief,
+    DeskRuntime,
+    DeskService,
+    ModeWAL,
+    ReconciliationGate,
+    reconcile,
+)
+
+from danos_runner.forecast_client import HttpForecastClient
+from danos_runner.pipeline import Pipeline, PipelineConfig
+from danos_runner.scheduler import Scheduler
+
+log = logging.getLogger("danos.runner")
+
+
+def _require(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        msg = f"{name} is not set"
+        raise SystemExit(f"FATAL: {msg}")
+    return value
+
+
+def _universe() -> list[SymbolSpec]:
+    """DANOS_UNIVERSE=XAUUSD:5m,EURUSD:5m
+
+    An empty universe is refused rather than defaulted. A runner that ticks
+    forever over zero symbols reports perfect health and does nothing, which is
+    the most expensive kind of quiet.
+    """
+    raw = _require("DANOS_UNIVERSE")
+    venue = os.environ.get("DANOS_VENUE", "openbb")
+    specs: list[SymbolSpec] = []
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        symbol, _, timeframe = entry.partition(":")
+        specs.append(
+            SymbolSpec(symbol=symbol.strip(), timeframe=(timeframe or "5m").strip(), venue=venue)
+        )
+    if not specs:
+        raise SystemExit("FATAL: DANOS_UNIVERSE parsed to zero symbols")
+    return specs
+
+
+def _council(get: object) -> Council | None:
+    """The council, or None. A HALF-configured provider raises rather than
+    quietly running kronos-only - see load_llm_config."""
+    from collections.abc import Callable
+    from typing import cast
+
+    config = load_llm_config(cast("Callable[[str], str | None]", get))
+    if config is None:
+        log.warning(
+            "no LLM provider configured: every candidate will be kronos_only, "
+            "and the mandate decides whether that trades"
+        )
+        return None
+    log.info("council: %s / %s", config.provider, config.model)
+    return LlmCouncil(config)
+
+
+async def main() -> int:
+    logging.basicConfig(
+        level=os.environ.get("DANOS_LOG_LEVEL", "INFO"),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    dsn = _require("DANOS_DB_URL")
+    redis_url = os.environ.get("DANOS_REDIS_URL", "redis://redis:6379/0")
+    forecast_url = os.environ.get("DANOS_FORECAST_URL", "http://forecast:8083")
+    universe = _universe()
+
+    store = TimescaleStore(dsn)
+    await store.connect()
+    redis = RedisBus(redis_url)
+    await redis.connect()
+    bus = AuditedBus(redis, store)
+
+    # The provider. OpenBB in production; the fake only when explicitly asked
+    # for, never as a fallback - a runner that silently trades synthetic bars is
+    # worse than one that refuses to start.
+    from danos_data.providers import FakeProvider, OpenBBHTTPProvider
+
+    if os.environ.get("DANOS_USE_FAKE_PROVIDER") == "1":
+        log.warning("DANOS_USE_FAKE_PROVIDER=1 - SYNTHETIC BARS, not market data")
+        provider: object = FakeProvider()
+    else:
+        provider = OpenBBHTTPProvider(os.environ.get("DANOS_OPENBB_URL", "http://openbb:8000"))
+
+    data = DataService(
+        provider=provider,  # type: ignore[arg-type]
+        store=store,
+        bus=bus,
+        universe=universe,
+    )
+
+    # M2 ships the replay broker; the MT5 bridge is wired in once it runs on an
+    # x86_64 host. Naming the mode here rather than silently defaulting.
+    broker = ReplayBroker(
+        expected_login="REPLAY",
+        default_costs=ReplayCosts(spread_points=Decimal("0.30"), commission_per_lot=Decimal(7)),
+    )
+    await broker.connect()
+    log.warning("broker: REPLAY (paper fills). No live venue is attached.")
+
+    gate = ReconciliationGate()
+    gate.record(
+        await reconcile(broker, DeskBelief(positions=(), balance=None), trigger="runner_start")
+    )
+
+    from danos_config.crypto import SecretStore
+
+    vault = SecretStore(
+        Path(os.environ.get("DANOS_VAULT_DIR", "/data/vault")),
+        Path(_require("DANOS_MASTER_KEY_FILE")).read_bytes(),
+    )
+
+    desk = DeskService(
+        broker=broker,
+        bus=bus,
+        mandate=_mandate(),
+        runtime=DeskRuntime(
+            mode=ExecutionMode[os.environ.get("DANOS_MODE", "SHADOW").upper()],
+            equity=Decimal(os.environ.get("DANOS_EQUITY", "10000")),
+            peak_equity=Decimal(os.environ.get("DANOS_EQUITY", "10000")),
+        ),
+        gate=gate,
+        wal=ModeWAL(Path(os.environ.get("DANOS_RUNTIME_DIR", "/data/runtime")) / "mode.json"),
+        thresholds=DemotionThresholds(
+            daily_loss_cap=Decimal(os.environ.get("DANOS_DAILY_LOSS_CAP", "500")),
+            drawdown_ceiling_pct=float(os.environ.get("DANOS_DRAWDOWN_PCT", "10")),
+            slippage_baseline_bps=3.0,
+            max_forecast_age_seconds=900.0,
+        ),
+        max_dispersion=float(os.environ.get("DANOS_MAX_DISPERSION", "0.10")),
+    )
+
+    pipeline = Pipeline(
+        data=data,
+        forecaster=HttpForecastClient(forecast_url),
+        desk=desk,
+        governor=TokenGovernor(
+            pricing=ModelPricing(
+                input_per_mtok=Decimal(os.environ.get("DANOS_LLM_IN_PER_MTOK", "3")),
+                output_per_mtok=Decimal(os.environ.get("DANOS_LLM_OUT_PER_MTOK", "15")),
+            ),
+            hard_cap_usd_per_day=Decimal(os.environ.get("DANOS_TOKEN_CAP_USD", "1.00")),
+            per_debate_ceiling_usd=Decimal(os.environ.get("DANOS_DEBATE_CEILING_USD", "0.30")),
+            typical_debate_cost_usd=Decimal(os.environ.get("DANOS_TYPICAL_DEBATE_USD", "0.05")),
+        ),
+        council=_council(vault.get),
+        config=PipelineConfig(
+            max_dispersion=float(os.environ.get("DANOS_MAX_DISPERSION", "0.10")),
+            ranking=RankingPolicy(
+                min_edge_score=float(os.environ.get("DANOS_MIN_EDGE", "0.10")),
+                max_debates_per_cycle=int(os.environ.get("DANOS_MAX_DEBATES", "5")),
+            ),
+            horizon_bars=int(os.environ.get("DANOS_HORIZON_BARS", "12")),
+            sample_count=int(os.environ.get("DANOS_SAMPLE_COUNT", "30")),
+        ),
+    )
+
+    scheduler = Scheduler(
+        pipeline.tick,
+        cadence_seconds=int(os.environ.get("DANOS_CADENCE_SECONDS", "900")),
+    )
+
+    # SIGTERM finishes the tick in flight rather than dropping it. Stopping
+    # mid-cycle could leave a snapshot published with no decision recorded
+    # against it - a gap that reads, months later, exactly like a decision we
+    # cannot account for.
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, scheduler.request_stop)
+
+    log.info(
+        "runner up: %s symbols, %ss cadence, mode=%s",
+        len(universe),
+        scheduler._cadence,  # noqa: SLF001
+        desk.runtime.mode.value,
+    )
+    stats = await scheduler.run()
+    log.info(
+        "runner stopped after %s ticks (%s failed, %s overran)",
+        stats.ticks,
+        stats.failures,
+        stats.overruns,
+    )
+
+    await redis.close()
+    await store.close()
+    return 0
+
+
+def _mandate() -> Mandate:
+    """Load the signed mandate from disk.
+
+    NOT constructed from environment variables. The mandate is the L3 risk
+    boundary; assembling it from a dozen env vars would mean a typo in a compose
+    file silently widens the risk limits, and nothing would record that it had
+    changed.
+    """
+    path = Path(os.environ.get("DANOS_MANDATE_FILE", "/data/runtime/mandate.json"))
+    if not path.exists():
+        raise SystemExit(
+            f"FATAL: no mandate at {path}. The desk will not trade without an "
+            f"explicit risk mandate; see docs for how to write one."
+        )
+    return Mandate.model_validate_json(path.read_text())
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

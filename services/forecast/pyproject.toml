@@ -3,7 +3,7 @@ name = "danos-forecast"
 version = "0.1.0"
 description = "DanOS forecast service: Kronos gating and sizing, with a startup self-benchmark"
 requires-python = ">=3.12,<3.13"
-dependencies = ["danos-contracts", "danos-data"]
+dependencies = ["danos-contracts", "danos-data", "fastapi>=0.115", "uvicorn[standard]>=0.30"]
 
 # NOTE: torch, pandas and the Kronos package are installed only in the forecast
 # CONTAINER, with the CPU-only wheel. They are deliberately absent here so the

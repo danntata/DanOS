@@ -71,10 +71,12 @@ ENV PATH="/opt/venv/bin:$PATH" \
 
 RUN mkdir -p /models && chmod 777 /models
 
-# The startup self-benchmark, NOT a server. `ForecastService.run_cycle` is
-# driven by a scheduler that is not wired yet, and a CMD that started a web
-# server serving nothing would report healthy while doing no work.
+# The HTTP surface the runner calls. `python -m danos_forecast` still runs the
+# startup self-benchmark and is worth running once on a new box: a non-zero exit
+# means the machine cannot scan the universe inside one cadence.
 #
-# A non-zero exit means this box cannot forecast the universe inside one
-# cadence, which is a deployment that should not proceed.
-CMD ["python", "-m", "danos_forecast"]
+# /health says the process answers. /ready says the MODEL is loaded - compose
+# waits on the second, because a container that accepts forecast requests it
+# cannot serve just relocates the failure to the runner a tick later.
+CMD ["python", "-m", "uvicorn", "danos_forecast.app:app", \
+     "--host", "0.0.0.0", "--port", "8083", "--no-server-header"]

@@ -67,6 +67,16 @@ class CycleResult:
     market_closed: bool = False
     errors: list[str] = field(default_factory=list)
 
+    # The snapshots this cycle actually published. Carried, not just counted,
+    # because the next stage needs the POINTERS - and re-reading them off the
+    # bus to learn what we just wrote would be a second source of truth about
+    # our own cycle.
+    snapshots: list[MarketSnapshot] = field(default_factory=list)
+
+    # Which symbols went stale, not just how many. A count tells the operator
+    # something is wrong; the names tell them what.
+    stale_symbols: list[str] = field(default_factory=list)
+
     @property
     def health(self) -> HealthState:
         if self.market_closed:
@@ -187,6 +197,7 @@ class DataService:
             Envelope.wrap(snapshot, trace_id=trace_id, producer=PRODUCER),
         )
         result.published += 1
+        result.snapshots.append(snapshot)
 
     async def _handle_stale(
         self, spec: SymbolSpec, trace_id: str, reason: str, result: CycleResult
@@ -194,6 +205,7 @@ class DataService:
         count = self._consecutive_failures.get(spec.symbol, 0) + 1
         self._consecutive_failures[spec.symbol] = count
         result.stale += 1
+        result.stale_symbols.append(spec.symbol)
         result.errors.append(f"{spec.symbol}: {reason}")
 
         log.warning(
