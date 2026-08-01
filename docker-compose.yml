@@ -259,13 +259,42 @@ services:
     environment:
       DANOS_MT5_LOGIN: ${DANOS_MT5_LOGIN:-}
       DANOS_MT5_SERVER: ${DANOS_MT5_SERVER:-}
+      DANOS_MT5_TOKEN: ${DANOS_MT5_TOKEN:?set in .env - bootstrap.sh generates one}
+      DANOS_BRIDGE_PORT: "8084"
     volumes:
       - mt5wine:/wine
     ports:
-      # noVNC ONLY, for the one-time manual login and enabling AutoTrading.
-      # RPyC 18812 is deliberately NOT published: allow_all_attrs makes it
-      # effectively remote code execution, so it stays on the compose network.
+      # noVNC, for the one-time manual login and enabling AutoTrading.
+      #
+      # THIS IS A FULL DESKTOP ONTO THE ACCOUNT. It is password-protected (see
+      # entrypoint.sh) but VNC passwords truncate at 8 characters, so keep it
+      # on 127.0.0.1 and reach it with `ssh -L 6080:localhost:6080` rather than
+      # binding it to a Tailscale address. Comment it out entirely once the
+      # first login is done - it is not needed again.
+      #
+      # 8084 IS DELIBERATELY NOT PUBLISHED. The runner reaches the bridge as
+      # http://mt5-bridge:8084 on the compose network. This is least privilege
+      # by TOPOLOGY rather than by policy: an unpublished port has no ACL to
+      # misconfigure. Publishing it would put an order-placing endpoint on the
+      # host interface for no gain.
       - "${DANOS_BIND:-127.0.0.1}:${DANOS_MT5_VNC_PORT:-6080}:6080"
+    healthcheck:
+      # /health reports autotrading SEPARATELY. A bridge whose terminal is
+      # logged out answers this port perfectly well and cannot trade - which is
+      # exactly the state that reported healthy for 46 minutes once already.
+      test:
+        - CMD-SHELL
+        - >-
+          wine /wine/drive_c/Python311/python.exe -c
+          "import urllib.request,json,os,sys;
+          r=urllib.request.Request('http://localhost:8084/health',
+          headers={'Authorization':'Bearer '+os.environ['DANOS_MT5_TOKEN']});
+          d=json.load(urllib.request.urlopen(r));
+          sys.exit(0 if d['logged_in'] and d['autotrading'] else 1)"
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 300s
     deploy:
       resources:
         limits: { memory: 1500M }

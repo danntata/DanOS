@@ -24,7 +24,8 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 
-from danos_broker import ReplayBroker, ReplayCosts
+from danos_broker import BrokerAdapter, Mt5RestBridge, ReplayBroker, ReplayCosts
+from danos_config.crypto import SecretStore
 from danos_contracts import ExecutionMode, Mandate
 from danos_data.bus import AuditedBus, RedisBus
 from danos_data.service import DataService, SymbolSpec
@@ -97,6 +98,39 @@ def _council(get: object) -> Council | None:
     return LlmCouncil(config)
 
 
+def _build_broker(vault: SecretStore) -> BrokerAdapter:
+    """Pick the venue. NO FALLBACK, deliberately.
+
+    `DANOS_BROKER=mt5` with an unconfigured vault raises rather than quietly
+    dropping back to paper fills. A runner that silently paper-trades when you
+    asked for a live venue reports healthy, produces plausible fills, and is
+    discovered when a broker statement disagrees with the equity curve.
+    """
+    kind = os.environ.get("DANOS_BROKER", "replay").strip().lower()
+
+    if kind == "mt5":
+        login = (vault.get("mt5_login") or "").strip()
+        token = (vault.get("mt5_bridge_token") or "").strip()
+        missing = [n for n, v in (("mt5_login", login), ("mt5_bridge_token", token)) if not v]
+        if missing:
+            raise SystemExit(
+                f"FATAL: DANOS_BROKER=mt5 needs {', '.join(missing)} in the vault. "
+                f"Refusing to start rather than falling back to replay."
+            )
+        url = os.environ.get("DANOS_MT5_URL", "http://mt5-bridge:8084")
+        log.info("broker: MT5 bridge at %s, account %s", url, login)
+        return Mt5RestBridge(url, token=token, expected_login=login)
+
+    if kind == "replay":
+        log.warning("broker: REPLAY (paper fills). No live venue is attached.")
+        return ReplayBroker(
+            expected_login="REPLAY",
+            default_costs=ReplayCosts(spread_points=Decimal("0.30"), commission_per_lot=Decimal(7)),
+        )
+
+    raise SystemExit(f"FATAL: unknown DANOS_BROKER {kind!r}; use 'replay' or 'mt5'")
+
+
 async def main() -> int:
     logging.basicConfig(
         level=os.environ.get("DANOS_LOG_LEVEL", "INFO"),
@@ -132,25 +166,18 @@ async def main() -> int:
         universe=universe,
     )
 
-    # M2 ships the replay broker; the MT5 bridge is wired in once it runs on an
-    # x86_64 host. Naming the mode here rather than silently defaulting.
-    broker = ReplayBroker(
-        expected_login="REPLAY",
-        default_costs=ReplayCosts(spread_points=Decimal("0.30"), commission_per_lot=Decimal(7)),
+    # The vault first: the broker may need credentials out of it.
+    vault = SecretStore(
+        Path(os.environ.get("DANOS_VAULT_DIR", "/data/vault")),
+        Path(_require("DANOS_MASTER_KEY_FILE")).read_bytes(),
     )
+
+    broker = _build_broker(vault)
     await broker.connect()
-    log.warning("broker: REPLAY (paper fills). No live venue is attached.")
 
     gate = ReconciliationGate()
     gate.record(
         await reconcile(broker, DeskBelief(positions=(), balance=None), trigger="runner_start")
-    )
-
-    from danos_config.crypto import SecretStore
-
-    vault = SecretStore(
-        Path(os.environ.get("DANOS_VAULT_DIR", "/data/vault")),
-        Path(_require("DANOS_MASTER_KEY_FILE")).read_bytes(),
     )
 
     desk = DeskService(
@@ -177,6 +204,7 @@ async def main() -> int:
         data=data,
         forecaster=HttpForecastClient(forecast_url),
         desk=desk,
+        broker=broker,
         governor=TokenGovernor(
             pricing=ModelPricing(
                 input_per_mtok=Decimal(os.environ.get("DANOS_LLM_IN_PER_MTOK", "3")),

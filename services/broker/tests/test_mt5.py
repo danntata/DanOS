@@ -16,77 +16,10 @@ from danos_broker.adapter import BrokerUnavailableError
 from danos_broker.mt5 import MAGIC, RETCODE_MEANINGS, Mt5Bridge, Mt5Credentials
 from danos_contracts import AssetClass, ExecutionMode, OrderType, Side
 from danos_contracts.events import OrderIntent, OrderValidated
+from fakes import FakeMt5
+from fakes import FakeObj as _Obj
 
 CREDS = Mt5Credentials(login="52983217", password="hunter2", server="ICMarketsSC-Demo")
-
-
-class _Obj:
-    def __init__(self, **kw: Any) -> None:
-        self.__dict__.update(kw)
-
-
-class FakeMt5:
-    """Stands in for the MetaTrader5 module. Every knob a test needs."""
-
-    def __init__(self, *, login: int = 52983217) -> None:
-        self.account_login = login
-        self.initialized = False
-        self.logged_in = False
-        self.trade_allowed = True
-        self.tick_available = True
-        self.next_retcode = 10009
-        self.sent: list[dict[str, Any]] = []
-        self.open_positions: list[Any] = []
-        self.shutdown_calls = 0
-        self.init_ok = True
-        self.login_ok = True
-
-    def initialize(self, **kwargs: Any) -> bool:
-        self.initialized = self.init_ok
-        return self.init_ok
-
-    def login(self, login: int, password: str, server: str) -> bool:
-        self.logged_in = self.login_ok
-        return self.login_ok
-
-    def shutdown(self) -> None:
-        self.shutdown_calls += 1
-        self.initialized = False
-
-    def last_error(self) -> tuple[int, str]:
-        return (-1, "fake error")
-
-    def terminal_info(self) -> Any:
-        return _Obj(trade_allowed=self.trade_allowed)
-
-    def account_info(self) -> Any:
-        return _Obj(
-            login=self.account_login,
-            server="ICMarketsSC-Demo",
-            currency="USD",
-            balance=10000.0,
-            equity=10000.0,
-            margin=0.0,
-            margin_free=10000.0,
-        )
-
-    def positions_get(self, **kwargs: Any) -> Any:
-        return self.open_positions
-
-    def symbol_info_tick(self, symbol: str) -> Any:
-        return _Obj(bid=3349.5, ask=3350.5) if self.tick_available else None
-
-    def symbol_info(self, symbol: str) -> Any:
-        return _Obj(point=0.01)
-
-    def order_send(self, request: dict[str, Any]) -> Any:
-        self.sent.append(request)
-        return _Obj(
-            retcode=self.next_retcode,
-            price=request.get("price", 3350.5),
-            volume=request.get("volume", 0.1),
-            order=987654,
-        )
 
 
 def bridge(fake: FakeMt5 | None = None, **kw: Any) -> tuple[Mt5Bridge, FakeMt5]:

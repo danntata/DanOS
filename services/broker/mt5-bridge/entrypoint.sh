@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MT5 bridge entrypoint. Xvfb -> Wine -> MT5 terminal -> RPyC.
+# MT5 bridge entrypoint. Xvfb -> Wine -> MT5 terminal -> REST bridge.
 #
 # First run is NOT unattended, and pretending otherwise wastes a day. MT5 shows
 # a login dialog and AutoTrading must be enabled by hand once. Open noVNC on
@@ -57,11 +57,31 @@ start_xvfb() {
 }
 
 start_vnc() {
-  # The one-time manual login surface. Not published to the host by compose;
-  # reach it over the compose network or an SSH tunnel.
-  x11vnc -display "${DISPLAY}" -forever -shared -nopw -quiet -bg >/dev/null 2>&1 || true
+  # The one-time manual login surface, and the single most dangerous port in
+  # the stack: it is a full desktop onto the terminal that holds the broker
+  # credentials. Anyone who reaches it can place orders, read the account, and
+  # change terminal settings - everything 8084 is locked down to prevent.
+  #
+  # This used to run with -nopw and a comment claiming compose did not publish
+  # it. Compose DID publish it, and README/.env.example invite binding it to a
+  # Tailscale address - which would have put an unauthenticated remote desktop
+  # on a live trading account onto the whole tailnet.
+  if [[ -z "${DANOS_MT5_TOKEN:-}" ]]; then
+    log "FAILED: DANOS_MT5_TOKEN is not set; refusing to start an unauthenticated VNC"
+    exit 1
+  fi
+  local pwfile="${WINEPREFIX}/.vncpasswd"
+  # The bridge token doubles as the VNC password: one secret, already generated
+  # by bootstrap.sh and already required. VNC passwords truncate at 8 chars, so
+  # this is weak auth - it is a speed bump in front of a port that should also
+  # not be exposed, not a substitute for not exposing it.
+  x11vnc -storepasswd "${DANOS_MT5_TOKEN:0:8}" "${pwfile}" >/dev/null 2>&1
+  chmod 600 "${pwfile}"
+  x11vnc -display "${DISPLAY}" -forever -shared -rfbauth "${pwfile}" \
+      -quiet -bg >/dev/null 2>&1 || true
   websockify --web=/usr/share/novnc 6080 localhost:5900 >/dev/null 2>&1 &
-  log "noVNC on :6080 (first login and AutoTrading must be done here BY HAND)"
+  log "noVNC on :6080 - password is the FIRST 8 CHARS of DANOS_MT5_TOKEN"
+  log "  (first login and AutoTrading must be done here BY HAND)"
 }
 
 bootstrap_wine() {
@@ -119,9 +139,9 @@ install_python() {
   # The abort happens at IMPORT time, so every single call into MetaTrader5
   # dies before it does anything. Pinning here rather than hoping pip resolves
   # a compatible version on its own.
-  log "installing MetaTrader5 + rpyc (WINDOWS wheels, inside the prefix)"
+  log "installing MetaTrader5 + FastAPI (WINDOWS wheels, inside the prefix)"
   wine "${WIN_PY}" -m pip install --no-warn-script-location \
-      "numpy<2" MetaTrader5 rpyc \
+      "numpy<2" MetaTrader5 fastapi "uvicorn[standard]" \
     || { log "FAILED: pip install inside wine"; exit 1; }
 
   # Prove the three imports work NOW, at install time, rather than discovering
@@ -131,13 +151,13 @@ install_python() {
   log "verifying the imports"
   rm -f "${WINEPREFIX}/drive_c/danos-import-check.txt"
   wine "${WIN_PY}" -c "
-import MetaTrader5, rpyc, numpy, pathlib
+import MetaTrader5, fastapi, uvicorn, numpy, pathlib
 pathlib.Path(r'C:\\danos-import-check.txt').write_text(
-    'MetaTrader5 ' + MetaTrader5.__version__ + ' | rpyc ' + rpyc.__version__ +
+    'MetaTrader5 ' + MetaTrader5.__version__ + ' | fastapi ' + fastapi.__version__ +
     ' | numpy ' + numpy.__version__)
 " || true
   if [[ ! -f "${WINEPREFIX}/drive_c/danos-import-check.txt" ]]; then
-    log "FAILED: MetaTrader5/rpyc/numpy do not import under wine"
+    log "FAILED: MetaTrader5/fastapi/uvicorn/numpy do not import under wine"
     log "  this is the check that exists so a broken prefix cannot look healthy"
     exit 1
   fi
@@ -162,7 +182,7 @@ install_terminal() {
 
   # THIS IS WHERE AN ARM HOST ACTUALLY STOPS, and it is worth being precise
   # because everything BEFORE it succeeds and invites the wrong conclusion:
-  # Xvfb, the Wine prefix, Windows Python, MetaTrader5, rpyc, numpy, and even
+  # Xvfb, the Wine prefix, Windows Python, MetaTrader5, FastAPI, numpy, and even
   # Wine GUI apps (winecfg, notepad) all run fine under emulation.
   #
   # mt5setup.exe is a genuine amd64 PE, and it dies in Wine's exception
@@ -208,23 +228,39 @@ serve() {
   install_terminal
   start_terminal
 
-  log "starting RPyC server"
+  log "starting the REST bridge on :${DANOS_BRIDGE_PORT:-8084}"
   log ""
   log "  IF THIS IS THE FIRST RUN: open noVNC, log into account"
   log "  ${DANOS_MT5_LOGIN:-<login>} on ${DANOS_MT5_SERVER:-<server>}, then"
   log "  ENABLE THE AUTOTRADING BUTTON. Without it every order is rejected"
   log "  with retcode 10027 while everything else looks perfectly healthy."
   log ""
-  exec wine "${WIN_PY}" /opt/rpyc_server.py
+  exec wine "${WIN_PY}" /opt/bridge_server.py
 }
 
 healthcheck() {
-  # Healthy means the RPyC port answers. It does NOT mean the terminal is logged
-  # in or AutoTrading is on - Mt5Bridge.connect() checks both, loudly, and that
-  # distinction is deliberate: a container that reports healthy while refusing
-  # every order is worse than one that reports unhealthy.
-  pgrep -f rpyc_server.py >/dev/null 2>&1 || exit 1
-  (echo > /dev/tcp/127.0.0.1/18812) >/dev/null 2>&1 || exit 1
+  # HEALTHY MEANS THE TERMINAL COULD ACTUALLY TRADE, not that a port answers.
+  #
+  # This used to pgrep rpyc_server.py and probe 18812 - both stale after the
+  # REST rewrite, so a plain `docker run` reported permanently unhealthy while
+  # the bridge worked perfectly. Compose overrides the healthcheck, which is
+  # why it went unnoticed.
+  #
+  # It also used to accept "the port answers" as healthy. A terminal that is
+  # logged out answers its port and rejects every order, which is the exact
+  # green-while-broken state this project keeps having to dig out of. So
+  # /health is asked for logged_in AND autotrading.
+  [[ -n "${DANOS_MT5_TOKEN:-}" ]] || exit 1
+  pgrep -f bridge_server.py >/dev/null 2>&1 || exit 1
+  wine "${WIN_PY}" -c "
+import json, os, sys, urllib.request
+port = os.environ.get('DANOS_BRIDGE_PORT', '8084')
+req = urllib.request.Request(
+    'http://127.0.0.1:' + port + '/health',
+    headers={'Authorization': 'Bearer ' + os.environ['DANOS_MT5_TOKEN']})
+d = json.load(urllib.request.urlopen(req, timeout=10))
+sys.exit(0 if d['logged_in'] and d['autotrading'] else 1)
+" >/dev/null 2>&1 || exit 1
   exit 0
 }
 

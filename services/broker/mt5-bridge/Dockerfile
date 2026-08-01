@@ -51,12 +51,13 @@ RUN wget -q "https://www.python.org/ftp/python/${PYTHON_WIN_VERSION}/python-${PY
  && wget -q https://bootstrap.pypa.io/get-pip.py -O /tmp/get-pip.py
 
 COPY services/broker/mt5-bridge/entrypoint.sh /entrypoint.sh
-COPY services/broker/mt5-bridge/rpyc_server.py /opt/rpyc_server.py
+COPY services/broker/mt5-bridge/bridge_server.py /opt/bridge_server.py
 RUN chmod +x /entrypoint.sh
 
-# 18812 RPyC (bound to the compose network only, never published)
+# 8084  the REST bridge. NEVER published - the runner reaches it on the
+#       compose network. Least privilege by topology.
 # 6080  noVNC, for the one-time manual login and enabling AutoTrading
-EXPOSE 18812 6080
+EXPOSE 8084 6080
 
 VOLUME ["/wine", "/config"]
 

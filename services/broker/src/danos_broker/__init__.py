@@ -18,10 +18,12 @@ from danos_broker.adapter import (
     slippage_bps,
 )
 from danos_broker.replay import ReplayBroker, ReplayCosts, ReplayStats
+from danos_broker.rest import Mt5RestBridge
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "Mt5RestBridge",
     "AccountBoundBroker",
     "AccountInfo",
     "AccountMismatchError",
