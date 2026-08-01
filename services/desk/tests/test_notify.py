@@ -7,6 +7,7 @@ arrived" looks exactly like "nothing went wrong".
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 
 import httpx
@@ -172,3 +173,121 @@ class TestTheDeskActuallyAlerts:
 
         src = inspect.getsource(desk_service.DeskService)
         assert src.count("Alert.KILL_SWITCH") >= 1
+
+
+class TestAFailedSendIsDiagnosable:
+    """The send is best-effort and swallows failures, correctly - the desk must
+    demote whether or not the alert lands. That makes a misconfigured chat id
+    look exactly like a working one until an incident, when the message that
+    did not arrive is the only symptom.
+
+    A live test send returned HTTP 400 and the log said "telegram returned
+    HTTP 400" and nothing else.
+    """
+
+    async def test_the_reason_is_logged_not_just_the_status(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                400, json={"ok": False, "error_code": 400,
+                           "description": "Bad Request: chat not found"}
+            )
+
+        notifier = TelegramNotifier(
+            "123:secret-token",
+            "-999",
+            client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        with caplog.at_level("WARNING"):
+            assert await notifier.send(Alert.KILL_SWITCH, "t", "d") is False
+
+        assert any("chat not found" in r.message for r in caplog.records)
+
+    async def test_the_token_is_never_in_the_log(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Telegram echoes the request URL on some errors, and the token is a
+        PATH element of that URL. This log gets pasted into issues."""
+        token = "123456:AAHveryrealbottokenvalue"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                400,
+                json={"ok": False, "description": f"Bad Request to /bot{token}/sendMessage"},
+            )
+
+        notifier = TelegramNotifier(
+            token, "-999",
+            client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        with caplog.at_level("WARNING"):
+            await notifier.send(Alert.KILL_SWITCH, "t", "d")
+
+        for record in caplog.records:
+            assert token not in record.message
+            assert token not in str(record.args)
+
+    async def test_a_non_json_error_body_does_not_raise(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A proxy or a 502 page in front of Telegram returns HTML. An alert
+        path that raises while reporting a failure is worse than the failure."""
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(502, text="<html>bad gateway</html>")
+
+        notifier = TelegramNotifier(
+            "123:tok", "-999",
+            client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        with caplog.at_level("WARNING"):
+            assert await notifier.send(Alert.KILL_SWITCH, "t", "d") is False
+
+
+class TestTheTokenCannotReachALog:
+    """Telegram puts the bot token in the URL PATH. httpx logs the full request
+    URL at INFO. The runner is the process that sends alerts and it did not
+    install the redaction filter, so every demotion pushed would have written
+    the token into the container log in plain text.
+
+    Nothing had leaked yet only because no alert had ever been sent.
+    """
+
+    def test_a_tracked_token_is_scrubbed_from_any_log_line(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from danos_config import redaction
+
+        token = "8899583574:AAG2xQPyGS2KxuPG0tocxgRD8Acx"
+        redaction.SECRETS.track(token)
+        try:
+            logger = logging.getLogger("test.httpx.imitation")
+            redaction.install(logger)
+            with caplog.at_level("INFO"):
+                # Exactly the shape httpx emits.
+                logger.info(
+                    "HTTP Request: POST https://api.telegram.org/bot%s/sendMessage", token
+                )
+            rendered = "\n".join(r.getMessage() for r in caplog.records)
+            assert token not in rendered
+            assert "REDACTED" in rendered
+        finally:
+            redaction.SECRETS.clear()
+
+    def test_scrubbing_survives_the_token_being_inside_a_longer_string(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A URL is the case that matters: the secret is a substring, not the
+        whole message, so an equality check would miss it."""
+        from danos_config import redaction
+
+        token = "1234567:AAHsomethinglongenoughtomatter"
+        redaction.SECRETS.track(token)
+        try:
+            logger = logging.getLogger("test.substring")
+            redaction.install(logger)
+            with caplog.at_level("WARNING"):
+                logger.warning("failed calling /bot%s/sendMessage after 3 tries", token)
+            assert token not in "\n".join(r.getMessage() for r in caplog.records)
+        finally:
+            redaction.SECRETS.clear()

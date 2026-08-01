@@ -25,6 +25,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from danos_broker import BrokerAdapter, Mt5RestBridge, ReplayBroker, ReplayCosts
+from danos_config import redaction
 from danos_config.crypto import SecretStore
 from danos_contracts import ExecutionMode, Mandate
 from danos_data.bus import AuditedBus, RedisBus
@@ -139,6 +140,20 @@ async def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    # REDACTION BEFORE ANYTHING ELSE READS A SECRET.
+    #
+    # httpx logs the full request URL at INFO, and Telegram puts the bot token
+    # in the URL PATH - that is their API design, not a choice here. So every
+    # alert the desk pushes would have written the token into the container log
+    # in plain text. The vault service installs this filter; the runner, which
+    # is the process that actually sends the alerts, did not.
+    #
+    # httpx is also pinned to WARNING below. Two locks: the filter catches any
+    # secret from any library, and silencing the request log removes the noise
+    # that made the leak easy to miss in the first place.
+    redaction.install(logging.getLogger())
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
     dsn = _require("DANOS_DB_URL")
     redis_url = os.environ.get("DANOS_REDIS_URL", "redis://redis:6379/0")
     forecast_url = os.environ.get("DANOS_FORECAST_URL", "http://forecast:8083")
@@ -159,6 +174,12 @@ async def main() -> int:
         Path(os.environ.get("DANOS_VAULT_DIR", "/data/vault")),
         Path(_require("DANOS_MASTER_KEY_FILE")).read_bytes(),
     )
+
+    # Every secret the runner will hold, registered with the scrubber. Values
+    # are matched LITERALLY, so a token appearing inside a URL, a traceback or
+    # a third-party log line is caught wherever it surfaces.
+    for name in ("telegram_bot_token", "mt5_bridge_token", "mt5_password", "llm_api_key"):
+        redaction.SECRETS.track(vault.get(name))
 
     from danos_data.providers import FakeProvider, Mt5BridgeProvider, OpenBBHTTPProvider
 

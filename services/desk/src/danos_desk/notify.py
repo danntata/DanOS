@@ -129,11 +129,38 @@ class TelegramNotifier:
             return False
 
         if resp.status_code != httpx.codes.OK:
-            # Status only. The response body echoes the request URL on some
-            # errors, and the URL contains the bot token.
-            log.warning("telegram returned HTTP %s", resp.status_code)
+            # THE `description` FIELD ONLY, never the raw body. Telegram echoes
+            # the request URL on some errors and the URL contains the bot
+            # token, which is why this used to log the status alone.
+            #
+            # But a bare "HTTP 400" is undiagnosable, and the failure is silent
+            # by design - the desk must demote whether or not the alert lands.
+            # So a misconfigured chat id looked exactly like a working one
+            # until an incident, when the message that did not arrive was the
+            # only symptom. Telegram's own description says "chat not found",
+            # "bot was blocked by the user", "can't parse entities" - which is
+            # the difference between a five-minute fix and an afternoon.
+            log.warning(
+                "telegram returned HTTP %s: %s",
+                resp.status_code,
+                self._describe(resp),
+            )
             return False
         return True
+
+    def _describe(self, resp: httpx.Response) -> str:
+        """Telegram's `description`, with the token scrubbed for good measure.
+
+        The field does not contain the URL, but this is the one place in the
+        codebase where a leak would be silent and permanent - it goes to a log
+        that gets pasted into issues - so it is redacted anyway rather than
+        trusted to stay that way.
+        """
+        try:
+            description = str(resp.json().get("description", ""))
+        except ValueError:
+            return "no description"
+        return description.replace(self._token, "<token>") or "no description"
 
     async def close(self) -> None:
         if self._client is not None and self._owns_client:
