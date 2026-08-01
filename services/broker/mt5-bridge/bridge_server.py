@@ -416,8 +416,20 @@ def main() -> None:  # pragma: no cover - the in-Wine entrypoint
     token = os.environ.get("DANOS_MT5_TOKEN", "").strip()
     if not token:
         raise SystemExit("FATAL: DANOS_MT5_TOKEN is not set. The bridge will not serve.")
-    if not MetaTrader5.initialize():
-        raise SystemExit(f"FATAL: MetaTrader5.initialize() failed: {MetaTrader5.last_error()}")
+    # THE PATH IS NOT OPTIONAL UNDER WINE. Bare initialize() searches the
+    # Windows registry and the usual install locations; in a Wine prefix it
+    # finds neither and fails with
+    #
+    #   (-10003, 'IPC initialize failed, MetaTrader 5 x64 not found')
+    #
+    # which reads as "not installed" while the terminal is running in front of
+    # you. With an explicit path the same call returns (1, 'Success').
+    terminal = os.environ.get("DANOS_MT5_TERMINAL", r"C:\Program Files\MetaTrader 5\terminal64.exe")
+    if not MetaTrader5.initialize(path=terminal):
+        raise SystemExit(
+            f"FATAL: MetaTrader5.initialize(path={terminal!r}) failed: "
+            f"{MetaTrader5.last_error()}. Is the terminal RUNNING and logged in?"
+        )
 
     label = f"mt5:{os.environ.get('DANOS_MT5_SERVER', 'unknown')}"
     uvicorn.run(

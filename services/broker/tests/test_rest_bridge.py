@@ -334,3 +334,26 @@ class TestInFlightIsNotRetried:
         with pytest.raises(BrokerError):
             await bridge(handler).place(validated())
         assert calls["n"] == 1
+
+
+class TestRejectionsCarryTheirReason:
+    async def test_the_retcode_reaches_the_caller(self) -> None:
+        """A live smoke run returned HTTP 422 (rejected) and nothing else, and
+        finding out it meant "market closed" needed curl. The detail is
+        server-generated - a mapped retcode, not an echo of the request - so it
+        is safe to surface and it is the only thing that says WHY."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                422, json={"kind": "rejected", "detail": "retcode 10018 - market closed"}
+            )
+
+        with pytest.raises(BrokerError, match="market closed"):
+            await bridge(handler).place(validated())
+
+    async def test_an_unavailable_detail_also_surfaces(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503, json={"kind": "unavailable", "detail": "no tick for XAUUSD"})
+
+        with pytest.raises(BrokerUnavailableError, match="no tick"):
+            await bridge(handler).account()

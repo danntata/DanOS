@@ -120,14 +120,21 @@ class Mt5RestBridge:
         if resp.status_code >= httpx.codes.BAD_REQUEST:
             # Status and path only. Some gateways echo the request - including
             # the Authorization header - back in the error body.
-            kind = "unknown"
+            kind, detail = "unknown", ""
             try:
                 body = resp.json()
             except ValueError:
                 body = None
             if isinstance(body, dict):
                 kind = str(body.get("kind", "unknown"))
+                # The detail is SERVER-generated - a mapped retcode, not an echo
+                # of the request - so it carries no secret and it is the only
+                # thing that tells an operator WHY. Without it, "HTTP 422
+                # (rejected)" sent someone to curl to discover "market closed".
+                detail = str(body.get("detail", ""))[:200]
             msg = f"bridge returned HTTP {resp.status_code} ({kind}) from {path}"
+            if detail:
+                msg = f"{msg}: {detail}"
             if kind == "in_flight":
                 # The outcome is genuinely UNKNOWN: another attempt with this
                 # key is mid-send. Retrying is the double-send the key exists to
