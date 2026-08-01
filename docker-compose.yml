@@ -182,6 +182,12 @@ services:
       DANOS_MODE: ${DANOS_MODE:-shadow}
       DANOS_TOKEN_CAP_USD: ${DANOS_TOKEN_CAP_USD:-1.00}
       DANOS_USE_FAKE_PROVIDER: ${DANOS_USE_FAKE_PROVIDER:-}
+      # Venue and feed. Both default to the MT5 bridge on the compose network;
+      # point DANOS_MT5_URL at host.docker.internal:8084 to drive the Mac rig,
+      # which is the only difference between this and production.
+      DANOS_BROKER: ${DANOS_BROKER:-replay}
+      DANOS_PROVIDER: ${DANOS_PROVIDER:-mt5}
+      DANOS_MT5_URL: ${DANOS_MT5_URL:-http://mt5-bridge:8084}
     volumes:
       - ${DANOS_MASTER_KEY_PATH:-./secrets/master.key}:/run/secrets/master.key:ro
       - ./data/vault:/data/vault:ro
@@ -190,6 +196,12 @@ services:
       timescale: { condition: service_healthy }
       redis: { condition: service_healthy }
       forecast: { condition: service_healthy }
+    # Reaches the macOS smoke rig at host.docker.internal. Docker Desktop
+    # provides it already; declared so the SAME compose file works on the Linux
+    # VPS, where the bridge is a container and this simply goes unused. Only
+    # endpoints change between dev and prod - never business logic.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     # Same uid as the vault: a 0600 master key cannot be read by an unrelated
     # container uid, and loosening it would defeat the vault's own check.
     user: "${DANOS_UID:-1000}:${DANOS_GID:-1000}"

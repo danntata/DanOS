@@ -31,7 +31,7 @@ and tests/test_architecture.py fails the build if anyone breaks it.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
@@ -143,6 +143,111 @@ def _row_to_candle(row: dict[str, object]) -> Candle:
     ts = datetime.fromisoformat(str(raw_ts)) if isinstance(raw_ts, str) else raw_ts
     return Candle(
         ts=ts,  # type: ignore[arg-type]
+        open=dec("open"),
+        high=dec("high"),
+        low=dec("low"),
+        close=dec("close"),
+        volume=dec("volume") if row.get("volume") is not None else Decimal(0),
+    )
+
+
+class Mt5BridgeProvider:
+    """Candles from the venue we execute on.
+
+    THE FEED AND THE FILL COME FROM THE SAME PLACE, DELIBERATELY. A separate
+    market-data vendor gives you bars that agree with your broker most of the
+    time; the disagreements are the interesting ones, and they surface as
+    slippage nobody can explain because the two sources are never compared. For
+    a broker-executed FX strategy the broker IS the market.
+
+    It also removes an entire service, a second set of credentials, and a
+    vendor whose intraday FX coverage is the part of their free tier most
+    likely to change without warning.
+
+    Same Protocol as every other provider. The runner picks between them with
+    one environment variable and no other code changes.
+    """
+
+    name = "mt5"
+
+    def __init__(self, base_url: str, *, token: str, timeout: float = 20.0) -> None:
+        if not token:
+            # The bridge answers 401 without it, so an empty token would turn
+            # every fetch into an auth failure reported as a data outage.
+            msg = "Mt5BridgeProvider needs the bridge token"
+            raise ProviderError(msg)
+        self._base = base_url.rstrip("/")
+        self._token = token
+        self._timeout = httpx.Timeout(timeout)
+
+    @property
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._token}"}
+
+    async def healthy(self) -> bool:
+        """Healthy means the terminal could actually serve bars.
+
+        `logged_in` is checked, not just the status code. A bridge whose
+        terminal is logged out answers its port perfectly well and returns
+        nothing for every symbol - which reads as a quiet market.
+        """
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
+                resp = await client.get(f"{self._base}/health", headers=self._headers)
+                resp.raise_for_status()
+                payload = resp.json()
+        except (httpx.HTTPError, ValueError):
+            return False
+        return bool(payload.get("connected")) and bool(payload.get("logged_in"))
+
+    async def fetch_bars(self, symbol: str, timeframe: str, limit: int) -> list[Candle]:
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout) as client:
+                resp = await client.get(
+                    f"{self._base}/bars/{symbol}",
+                    params={"timeframe": timeframe, "limit": str(limit)},
+                    headers=self._headers,
+                )
+                resp.raise_for_status()
+                rows = resp.json()
+        except httpx.HTTPError as exc:
+            msg = f"mt5 bridge fetch failed for {symbol} {timeframe}: {type(exc).__name__}"
+            raise ProviderError(msg) from exc
+
+        if not isinstance(rows, list):
+            msg = f"mt5 bridge returned {type(rows).__name__}, expected a list of bars"
+            raise ProviderError(msg)
+        return [_bar_to_candle(r) for r in rows]
+
+
+def _bar_to_candle(row: dict[str, object]) -> Candle:
+    """Epoch seconds -> an AWARE UTC datetime.
+
+    `fromtimestamp` without a tz returns a naive local time, and a naive
+    timestamp compared against an aware one raises - or worse, silently shifts
+    every candle by the host's offset when it does not.
+    """
+    raw = row.get("ts")
+    if raw is None:
+        msg = f"bar has no ts: {sorted(row)}"
+        raise ProviderError(msg)
+    try:
+        ts = datetime.fromtimestamp(float(raw), tz=UTC)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        msg = f"bar has an unusable ts {raw!r}"
+        raise ProviderError(msg) from exc
+
+    def dec(key: str) -> Decimal:
+        value = row.get(key)
+        if value is None:
+            msg = f"bar missing {key}: {sorted(row)}"
+            raise ProviderError(msg)
+        # str() first: Decimal(float) carries the binary representation, so a
+        # close of 3355.20 becomes 3355.2000000000002 in the store.
+        return Decimal(str(value))
+
+    return Candle(
+        ts=ts,
         open=dec("open"),
         high=dec("high"),
         low=dec("low"),

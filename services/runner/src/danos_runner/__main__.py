@@ -153,25 +153,48 @@ async def main() -> int:
     # The provider. OpenBB in production; the fake only when explicitly asked
     # for, never as a fallback - a runner that silently trades synthetic bars is
     # worse than one that refuses to start.
-    from danos_data.providers import FakeProvider, OpenBBHTTPProvider
+    # THE VAULT FIRST. Both the broker and (with DANOS_PROVIDER=mt5) the data
+    # feed take credentials out of it, so it has to exist before either.
+    vault = SecretStore(
+        Path(os.environ.get("DANOS_VAULT_DIR", "/data/vault")),
+        Path(_require("DANOS_MASTER_KEY_FILE")).read_bytes(),
+    )
 
-    if os.environ.get("DANOS_USE_FAKE_PROVIDER") == "1":
-        log.warning("DANOS_USE_FAKE_PROVIDER=1 - SYNTHETIC BARS, not market data")
+    from danos_data.providers import FakeProvider, Mt5BridgeProvider, OpenBBHTTPProvider
+
+    # DEFAULTS TO MT5, the venue we execute on. A separate market-data vendor
+    # gives you bars that agree with your broker most of the time; the
+    # disagreements are the interesting ones, and they surface as slippage
+    # nobody can explain because the two sources are never compared.
+    #
+    # NO FALLBACK. A misconfigured provider raises rather than dropping to
+    # synthetic bars - a runner that silently trades a sine wave reports
+    # healthy the whole way.
+    source = os.environ.get("DANOS_PROVIDER", "mt5").strip().lower()
+
+    if os.environ.get("DANOS_USE_FAKE_PROVIDER") == "1" or source == "fake":
+        log.warning("SYNTHETIC BARS, not market data - nothing here is tradeable")
         provider: object = FakeProvider()
-    else:
+    elif source == "mt5":
+        token = (vault.get("mt5_bridge_token") or "").strip()
+        if not token:
+            raise SystemExit(
+                "FATAL: DANOS_PROVIDER=mt5 needs mt5_bridge_token in the vault. "
+                "Refusing to start rather than falling back to synthetic bars."
+            )
+        provider = Mt5BridgeProvider(
+            os.environ.get("DANOS_MT5_URL", "http://mt5-bridge:8084"), token=token
+        )
+    elif source == "openbb":
         provider = OpenBBHTTPProvider(os.environ.get("DANOS_OPENBB_URL", "http://openbb:8000"))
+    else:
+        raise SystemExit(f"FATAL: unknown DANOS_PROVIDER={source!r}; use mt5, openbb or fake")
 
     data = DataService(
         provider=provider,  # type: ignore[arg-type]
         store=store,
         bus=bus,
         universe=universe,
-    )
-
-    # The vault first: the broker may need credentials out of it.
-    vault = SecretStore(
-        Path(os.environ.get("DANOS_VAULT_DIR", "/data/vault")),
-        Path(_require("DANOS_MASTER_KEY_FILE")).read_bytes(),
     )
 
     broker = _build_broker(vault)

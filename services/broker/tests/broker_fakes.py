@@ -40,6 +40,42 @@ class FakeMt5:
         # /health reports `connected` separately from `logged_in`, because they
         # are different facts and only one of them is about having an account.
         self.connected = True
+        self.rates_calls: list[tuple[str, int, int, int]] = []
+        self.bars_available = True
+        # Newest first, index 0 forming - the shape copy_rates_from_pos uses.
+        self.bar_tape: list[dict[str, Any]] = [
+            {
+                "time": 1_785_000_000 + i * 300,
+                "open": 3355.0 + i,
+                "high": 3356.0 + i,
+                "low": 3354.0 + i,
+                "close": 3355.5 + i,
+                "tick_volume": 100 + i,
+            }
+            for i in range(10)
+        ]
+
+    # MetaTrader's integer encoding for timeframes. Declared here so the
+    # bridge's mapping is exercised rather than mocked away - M5 is 5 but H1
+    # is 16385, and a hardcoded map would be wrong in a way tests never see.
+    TIMEFRAME_M1 = 1
+    TIMEFRAME_M5 = 5
+    TIMEFRAME_M15 = 15
+    TIMEFRAME_M30 = 30
+    TIMEFRAME_H1 = 16385
+    TIMEFRAME_H4 = 16388
+    TIMEFRAME_D1 = 16408
+
+    def copy_rates_from_pos(
+        self, symbol: str, timeframe: int, start: int, count: int
+    ) -> list[dict[str, Any]] | None:
+        self.rates_calls.append((symbol, timeframe, start, count))
+        if not self.bars_available:
+            return None
+        # Index 0 is the FORMING bar. The fake serves from a list where index
+        # 0 is that bar, so a caller that forgets `start=1` gets it and the
+        # test notices.
+        return self.bar_tape[start : start + count]
 
     def initialize(self, **kwargs: Any) -> bool:
         self.initialized = self.init_ok

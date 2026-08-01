@@ -302,3 +302,67 @@ class SlowFakeMt5(FakeMt5):
             volume=request.get("volume", 0.1),
             order=self._ticket,
         )
+
+
+class TestBars:
+    """Candles from the venue we execute on."""
+
+    async def test_the_forming_bar_is_excluded(self) -> None:
+        """copy_rates_from_pos(.., 0, n) includes the candle currently being
+        built: its close is just the last tick, and its high and low will still
+        move. A forecast fitted on it is fitted partly on a bar that has not
+        happened, and it changes underneath you between one tick and the next.
+
+        The assertion is on the CALL, not the response - a response with the
+        right NUMBER of bars is exactly what an off-by-one would also produce.
+        """
+        mt5 = FakeMt5()
+        async with client(mt5) as c:
+            await c.get("/bars/XAUUSD?timeframe=5m&limit=5", headers=auth())
+        _, _, start, count = mt5.rates_calls[0]
+        assert start == 1, "start=0 hands back the forming bar"
+        assert count == 5
+
+    async def test_the_timeframe_maps_to_metatraders_encoding(self) -> None:
+        """M5 is 5 but H1 is 16385. A map that looked plausible and was wrong
+        would silently forecast on the wrong resolution."""
+        mt5 = FakeMt5()
+        async with client(mt5) as c:
+            await c.get("/bars/XAUUSD?timeframe=1h", headers=auth())
+        assert mt5.rates_calls[0][1] == 16385
+
+    async def test_an_unknown_timeframe_is_refused(self) -> None:
+        """NOT silently defaulted to 5m. A typo that quietly changes the
+        resolution is a strategy running on data it was not designed for."""
+        async with client(FakeMt5()) as c:
+            resp = await c.get("/bars/XAUUSD?timeframe=7m", headers=auth())
+        assert resp.status_code == 400
+        assert "unknown timeframe" in resp.json()["detail"]
+
+    async def test_an_unbounded_limit_is_refused(self) -> None:
+        """A decade of M1 stalls the single-threaded bridge for every caller,
+        including the one trying to flatten."""
+        async with client(FakeMt5()) as c:
+            assert (await c.get("/bars/XAUUSD?limit=999999", headers=auth())).status_code == 400
+            assert (await c.get("/bars/XAUUSD?limit=0", headers=auth())).status_code == 400
+
+    async def test_no_bars_is_an_error_not_an_empty_list(self) -> None:
+        """An empty list reads as a quiet market. A symbol missing from Market
+        Watch is not a quiet market, and the message says where to look."""
+        mt5 = FakeMt5()
+        mt5.bars_available = False
+        async with client(mt5) as c:
+            resp = await c.get("/bars/XAUUSD", headers=auth())
+        assert resp.status_code == 503
+        assert "Market Watch" in resp.json()["detail"]
+
+    async def test_bars_need_the_token(self) -> None:
+        async with client(FakeMt5()) as c:
+            assert (await c.get("/bars/XAUUSD")).status_code == 401
+
+    async def test_the_payload_carries_ohlcv_and_an_epoch_ts(self) -> None:
+        async with client(FakeMt5()) as c:
+            rows = (await c.get("/bars/XAUUSD?limit=3", headers=auth())).json()
+        assert len(rows) == 3
+        assert set(rows[0]) == {"ts", "open", "high", "low", "close", "volume"}
+        assert isinstance(rows[0]["ts"], int)

@@ -37,6 +37,11 @@ TRADE_RETCODE_DONE = 10009
 IDEMPOTENCY_TTL_SECONDS = 24 * 3600
 MAX_KEY_LENGTH = 128
 MIN_KEY_LENGTH = 8
+
+# A ceiling on one /bars request. Kronos looks at a few hundred candles; an
+# unbounded limit is a way for a caller to ask the terminal for a decade of
+# M1 and stall the single-threaded bridge for everyone else.
+MAX_BARS = 5000
 # A ceiling on remembered fills. 24h at a 15-minute cadence over a
 # 20-symbol universe is ~2k; 10k leaves headroom without letting a
 # hostile caller grow the map without bound.
@@ -183,6 +188,70 @@ def create_bridge_app(mt5: Any, *, token: str, broker_label: str) -> FastAPI:
         if t is None:
             raise _unavailable(f"no tick for {symbol}; is it in Market Watch?")
         return {"bid": float(t.bid), "ask": float(t.ask)}
+
+    # Read off the injected module rather than hardcoding MetaTrader's integer
+    # encoding (M5 is 5 but H1 is 16385). A fake in tests declares the same
+    # attributes, so the mapping is exercised rather than mocked away.
+    timeframes = {
+        name: getattr(mt5, attr)
+        for name, attr in (
+            ("1m", "TIMEFRAME_M1"),
+            ("5m", "TIMEFRAME_M5"),
+            ("15m", "TIMEFRAME_M15"),
+            ("30m", "TIMEFRAME_M30"),
+            ("1h", "TIMEFRAME_H1"),
+            ("4h", "TIMEFRAME_H4"),
+            ("1d", "TIMEFRAME_D1"),
+        )
+        if hasattr(mt5, attr)
+    }
+
+    @app.get("/bars/{symbol}", dependencies=guard)
+    def bars(symbol: str, timeframe: str = "5m", limit: int = 300) -> list[dict[str, Any]]:
+        """Candles from the VENUE WE EXECUTE ON.
+
+        A separate market-data vendor means the bars the desk reasons about and
+        the prices it gets filled at come from two different sources that agree
+        most of the time. The disagreements are the interesting ones and they
+        surface as unexplained slippage, so the feed is the broker.
+
+        THE FORMING BAR IS EXCLUDED. copy_rates_from_pos(.., 0, n) includes the
+        candle currently being built, whose close is just the last tick and
+        whose high and low will still move. A forecast fitted on it is fitted
+        partly on a bar that has not happened, and it changes underneath you
+        between one tick and the next.
+        """
+        if timeframe not in timeframes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unknown timeframe {timeframe!r}; known: {sorted(timeframes)}",
+            )
+        if not 1 <= limit <= MAX_BARS:
+            raise HTTPException(status_code=400, detail=f"limit must be 1-{MAX_BARS}")
+
+        # Start at index 1, not 0: index 0 IS the forming bar.
+        rows = mt5.copy_rates_from_pos(symbol, timeframes[timeframe], 1, limit)
+        if rows is None or len(rows) == 0:
+            raise _unavailable(
+                f"no bars for {symbol} {timeframe}; is it in Market Watch?"
+            )
+        return [
+            {
+                # Epoch seconds, UTC. MetaTrader reports bar time in the
+                # SERVER's timezone, which for IC Markets is not UTC - passing
+                # it through as a naive local timestamp would shift every
+                # candle by the broker's DST offset.
+                "ts": int(r["time"]),
+                "open": float(r["open"]),
+                "high": float(r["high"]),
+                "low": float(r["low"]),
+                "close": float(r["close"]),
+                "volume": float(r["tick_volume"]),
+            }
+            # copy_rates_from_pos returns oldest-first already, which is what
+            # the store and the forecaster both want.
+            for r in rows
+        ]
 
     @app.post("/place", dependencies=guard)
     def place(body: dict[str, Any]) -> dict[str, Any]:
