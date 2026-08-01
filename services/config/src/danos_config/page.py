@@ -62,6 +62,13 @@ _PAGE = """<!doctype html>
   .brand { display: flex; align-items: baseline; gap: .85rem; }
   .brand h1 { font-family: var(--serif); font-size: 2rem; font-weight: 500; margin: 0; }
   .brand .sub { font-family: var(--serif); font-style: italic; color: var(--navy-soft); }
+  .tools { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  nav a {
+    font-family: var(--mono); font-size: .7rem; letter-spacing: .1em;
+    text-transform: uppercase; color: var(--navy-soft); text-decoration: none;
+    border-bottom: 1px solid transparent; padding-bottom: 2px;
+  }
+  nav a:hover, nav a[aria-current] { color: var(--navy); border-bottom-color: var(--brass); }
   .stamp {
     font-family: var(--mono); font-size: .74rem; letter-spacing: .06em;
     text-transform: uppercase; color: var(--navy-soft);
@@ -144,7 +151,14 @@ _PAGE = """<!doctype html>
 <div class="wrap">
   <header>
     <div class="brand"><h1>DanOS</h1><span class="sub">Vault</span></div>
-    <div class="stamp" id="stamp">loading…</div>
+    <div class="tools">
+      <nav>
+        <a href="/" aria-current="page">Vault</a>
+        &nbsp;·&nbsp;
+        <a href="/admin">Admin</a>
+      </nav>
+      <div class="stamp" id="stamp">loading…</div>
+    </div>
   </header>
 
   <div class="banner">

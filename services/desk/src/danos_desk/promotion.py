@@ -28,6 +28,7 @@ and a named list is one they act on.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -90,15 +91,40 @@ class PromotionEvidence:
             raise ValueError(msg)
 
 
+# The acknowledgement key for the one step that stops being theoretical.
+CROSSING_INTO_REAL_MONEY = "crossing_into_real_money"
+
+
 @dataclass(frozen=True, slots=True)
 class PromotionAssessment:
+    """Two lists, and the difference between them is load-bearing.
+
+    `unmet` is EVIDENCE THAT IS MISSING. No human can sign it away; the only
+    way past it is to change what happened or change the criteria, and both of
+    those leave a trace.
+
+    `acknowledgements` are things a human must NAME OUT LOUD before the step
+    happens. They are not failures. Crossing from simulated to real capital is
+    the example this exists for: it is never routine, and it is also not a
+    deficiency that waiting another week would cure.
+
+    They were the same list once, and that was a quiet bug: with the real-money
+    line filed under `unmet`, `ready` was permanently false for demo ->
+    micro_live and `confirm_promotion` refused it forever. The system could not
+    reach real money by ANY path - which reads as caution and is really a
+    promotion gate that does not work.
+    """
+
     from_mode: ExecutionMode
     to_mode: ExecutionMode | None
     unmet: list[str] = field(default_factory=list)
+    acknowledgements: list[str] = field(default_factory=list)
 
     @property
     def ready(self) -> bool:
-        """Ready for a HUMAN to consider. Never ready to act on its own."""
+        """The EVIDENCE is sufficient. Never 'ready to act on its own': a step
+        with outstanding acknowledgements is still ready in this sense, and
+        confirm_promotion is still going to demand them by name."""
         return self.to_mode is not None and not self.unmet
 
     def summary(self) -> str:
@@ -109,10 +135,16 @@ class PromotionAssessment:
                 f"NOT READY to promote {self.from_mode.value} -> {self.to_mode.value}. "
                 f"Unmet: {'; '.join(self.unmet)}"
             )
-        return (
+        base = (
             f"Ready for REVIEW: {self.from_mode.value} -> {self.to_mode.value}. "
             f"A human must confirm; this is a recommendation, not a decision."
         )
+        if CROSSING_INTO_REAL_MONEY in self.acknowledgements:
+            return (
+                base + " CROSSING INTO REAL MONEY: this moves from simulated to "
+                "real capital and must be acknowledged deliberately."
+            )
+        return base
 
 
 def next_mode(mode: ExecutionMode) -> ExecutionMode | None:
@@ -182,28 +214,44 @@ def assess(
         unmet.append(f"net PnL {evidence.net_pnl:+} is not positive")
 
     # Real money is a different question from more of the same. Crossing into
-    # micro_live is where a mistake stops being theoretical, so it is called
-    # out as its own line rather than folded into the summary.
+    # micro_live is where a mistake stops being theoretical - so it is an
+    # ACKNOWLEDGEMENT, not an unmet criterion. Filing it under `unmet` made it
+    # unsatisfiable: no amount of clean trading removes it, so the step could
+    # never be confirmed at all.
+    acknowledgements: list[str] = []
     if target.risks_real_money and not evidence.mode.risks_real_money:
-        unmet.append(
-            "CROSSING INTO REAL MONEY: this promotion moves from simulated to "
-            "real capital. Confirm deliberately, not as a routine step"
-        )
+        acknowledgements.append(CROSSING_INTO_REAL_MONEY)
 
-    return PromotionAssessment(from_mode=evidence.mode, to_mode=target, unmet=unmet)
+    return PromotionAssessment(
+        from_mode=evidence.mode,
+        to_mode=target,
+        unmet=unmet,
+        acknowledgements=acknowledgements,
+    )
 
 
 class PromotionRefused(RuntimeError):  # noqa: N818 - a refusal, not an error condition
     """The gate said no, or nobody signed for it."""
 
 
-def confirm_promotion(assessment: PromotionAssessment, *, confirmed_by: str) -> ExecutionMode:
+def confirm_promotion(
+    assessment: PromotionAssessment,
+    *,
+    confirmed_by: str,
+    acknowledged: Sequence[str] = (),
+) -> ExecutionMode:
     """The ONLY way a mode goes up. Requires a named human.
 
     `confirmed_by` is not decorative: it is written to `mode_transitions`, and
     the schema independently refuses a promoted row without it. An empty string
     is rejected here so the failure happens at the call site rather than as a
     constraint violation three layers down.
+
+    `acknowledged` must name every acknowledgement the assessment raised. A
+    caller that passes `acknowledged=assessment.acknowledgements` has defeated
+    the point - the value has to come from the human, which is why the admin
+    page sends the keys the OPERATOR ticked and not the ones the page was told
+    about.
     """
     if not confirmed_by.strip():
         msg = (
@@ -220,6 +268,14 @@ def confirm_promotion(assessment: PromotionAssessment, *, confirmed_by: str) -> 
         msg = (
             f"gate not met, refusing to promote {assessment.from_mode.value} -> "
             f"{assessment.to_mode.value}: {'; '.join(assessment.unmet)}"
+        )
+        raise PromotionRefused(msg)
+
+    missing = [a for a in assessment.acknowledgements if a not in set(acknowledged)]
+    if missing:
+        msg = (
+            f"refusing to promote {assessment.from_mode.value} -> "
+            f"{assessment.to_mode.value}: not acknowledged: {', '.join(missing)}"
         )
         raise PromotionRefused(msg)
 

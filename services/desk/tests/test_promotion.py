@@ -11,6 +11,7 @@ from decimal import Decimal
 import pytest
 from danos_contracts import ExecutionMode
 from danos_desk.promotion import (
+    CROSSING_INTO_REAL_MONEY,
     PromotionAssessment,
     PromotionCriteria,
     PromotionEvidence,
@@ -112,24 +113,53 @@ class TestTheGateRefusesByDefault:
 
 
 class TestCrossingIntoRealMoney:
-    def test_demo_to_micro_live_always_needs_a_deliberate_confirmation(self) -> None:
-        """Otherwise the step from simulated to real capital is procedurally
-        identical to every step before it."""
+    def test_demo_to_micro_live_raises_an_acknowledgement_not_a_failure(self) -> None:
+        """An ACKNOWLEDGEMENT, not an unmet criterion. Filed under `unmet` it
+        was unsatisfiable - no amount of clean trading removes it - so `ready`
+        was permanently false and confirm_promotion refused the step forever.
+        The system could not reach real money by any path, which reads as
+        caution and is really a gate that does not work."""
         result = assess(passing(mode=ExecutionMode.DEMO))
         assert result.to_mode is ExecutionMode.MICRO_LIVE
-        assert not result.ready
-        assert any("REAL MONEY" in u for u in result.unmet)
+        assert result.unmet == []
+        assert result.ready is True
+        assert CROSSING_INTO_REAL_MONEY in result.acknowledgements
+
+    def test_the_crossing_cannot_be_taken_without_naming_it(self) -> None:
+        result = assess(passing(mode=ExecutionMode.DEMO))
+        with pytest.raises(PromotionRefused, match="not acknowledged"):
+            confirm_promotion(result, confirmed_by="dan")
+
+    def test_naming_it_allows_the_step(self) -> None:
+        result = assess(passing(mode=ExecutionMode.DEMO))
+        promoted = confirm_promotion(
+            result, confirmed_by="dan", acknowledged=[CROSSING_INTO_REAL_MONEY]
+        )
+        assert promoted is ExecutionMode.MICRO_LIVE
+
+    def test_an_acknowledgement_cannot_rescue_missing_evidence(self) -> None:
+        """Acknowledging is not overriding. The two lists do different jobs and
+        ticking a box must not substitute for ten clean days."""
+        result = assess(passing(mode=ExecutionMode.DEMO, clean_days=1))
+        with pytest.raises(PromotionRefused, match="gate not met"):
+            confirm_promotion(
+                result, confirmed_by="dan", acknowledged=[CROSSING_INTO_REAL_MONEY]
+            )
+
+    def test_the_summary_still_shouts_about_it(self) -> None:
+        """The operator reads the summary, not the field names."""
+        assert "REAL MONEY" in assess(passing(mode=ExecutionMode.DEMO)).summary()
 
     def test_paper_to_demo_does_not_carry_that_flag(self) -> None:
         result = assess(passing(mode=ExecutionMode.PAPER))
         assert result.to_mode is ExecutionMode.DEMO
-        assert not any("REAL MONEY" in u for u in result.unmet)
+        assert result.acknowledgements == []
 
     def test_micro_live_to_live_does_not_re_flag_it(self) -> None:
         """Already risking real money; the crossing happened one step ago."""
         result = assess(passing(mode=ExecutionMode.MICRO_LIVE))
         assert result.to_mode is ExecutionMode.LIVE
-        assert not any("REAL MONEY" in u for u in result.unmet)
+        assert result.acknowledgements == []
 
 
 class TestTheCeiling:

@@ -17,12 +17,15 @@ absence is a feature, and `test_no_endpoint_returns_a_secret_value` enforces it.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
+from danos_contracts.control import ControlAction, ControlCommand
+from danos_contracts.enums import ExecutionMode
 from danos_webauth import build_auth
 from danos_webauth.middleware import install_auth
 from fastapi import Depends, FastAPI, HTTPException, status
@@ -30,6 +33,8 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from danos_config import redaction
+from danos_config.admin_page import render_admin_page
+from danos_config.control_store import PostgresControlQueue
 from danos_config.crypto import SecretStore, VaultLockedError, load_master_key
 from danos_config.page import render_vault_page
 from danos_config.registry import (
@@ -131,7 +136,26 @@ async def _revalidate_cohort(changed: object, state: VaultState) -> None:
         state.validation[peer.name] = await validate_key(peer, value, state.store)
 
 
-def create_app(store_dir: Path = STORE_DIR) -> FastAPI:
+class ControlRequest(BaseModel):
+    """What the admin page posts. Deliberately not a ControlCommand.
+
+    `requested_by` and `reason` are required with no default. A default of
+    "operator" would make the command log unable to answer the only question
+    it exists to answer.
+    """
+
+    action: ControlAction
+    requested_by: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=1, max_length=500)
+    target_mode: ExecutionMode | None = None
+    # What the HUMAN ticked. Never derived from the assessment - see the
+    # module docstring of danos_config.admin_page.
+    acknowledged: list[str] = Field(default_factory=list, max_length=8)
+
+
+def create_app(store_dir: Path = STORE_DIR, control: Any = None) -> FastAPI:
+    resolved: dict[str, Any] = {"control": control}
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         global _state  # noqa: PLW0603
@@ -143,6 +167,22 @@ def create_app(store_dir: Path = STORE_DIR) -> FastAPI:
             # but every endpoint returns 503 until the master key is present.
             log.exception("vault locked at startup")
             _state = None
+
+        if resolved["control"] is None:
+            dsn = os.environ.get("DANOS_ADMIN_DSN", "")
+            if dsn:
+                import asyncpg
+
+                # The danos_admin role: INSERT on control_commands, SELECT on
+                # the desk's own assessment, and nothing else. Not the full
+                # `danos` credential this container used to carry and never use.
+                pool = await asyncpg.create_pool(dsn, min_size=1, max_size=3)
+                resolved["control"] = PostgresControlQueue(pool)
+            else:
+                # NOT a fake queue. An admin page whose buttons silently go
+                # nowhere is worse than one that says it cannot reach the desk.
+                log.warning("DANOS_ADMIN_DSN unset; the admin page will report NO CHANNEL")
+
         yield
         _state = None
         redaction.SECRETS.clear()
@@ -155,6 +195,53 @@ def create_app(store_dir: Path = STORE_DIR) -> FastAPI:
     # build_auth RAISES - this surface writes broker credentials and must never
     # be served openly.
     install_auth(app, build_auth(), surface="Vault")
+
+    def _control() -> Any:
+        queue = resolved["control"]
+        if queue is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "no control channel: DANOS_ADMIN_DSN is unset, so this page "
+                    "cannot reach the desk. Nothing was filed."
+                ),
+            )
+        return queue
+
+    @app.get("/admin", response_class=HTMLResponse)
+    async def admin_page() -> HTMLResponse:
+        return HTMLResponse(render_admin_page())
+
+    @app.get("/api/control")
+    async def control_state() -> dict[str, Any]:
+        queue = _control()
+        return {
+            "assessment": await queue.assessment(),
+            "commands": await queue.recent(),
+        }
+
+    @app.post("/api/control", status_code=status.HTTP_202_ACCEPTED)
+    async def file_command(request: ControlRequest) -> dict[str, Any]:
+        """202 ACCEPTED, NOT 200 OK.
+
+        The command has been filed, not applied. The desk claims it, re-checks
+        anything that moves toward risk, and may refuse it - so a 200 here
+        would be the web tier reporting an outcome it does not know.
+        """
+        queue = _control()
+        try:
+            command = ControlCommand(
+                action=request.action,
+                requested_by=request.requested_by,
+                reason=request.reason,
+                target_mode=request.target_mode,
+                acknowledged=tuple(request.acknowledged),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        command_id = await queue.enqueue(command)
+        return {"id": command_id, "status": "pending"}
 
     @app.get("/", response_class=HTMLResponse)
     async def vault_page() -> HTMLResponse:

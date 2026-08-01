@@ -31,6 +31,7 @@ services:
       # Read by db/migrations/004 via psql \getenv, so the read-only role's
       # password never has to live in a committed file.
       DANOS_DASHBOARD_PASSWORD: ${DANOS_DASHBOARD_PASSWORD:?set in .env - bootstrap.sh generates one}
+      DANOS_ADMIN_PASSWORD: ${DANOS_ADMIN_PASSWORD:?set in .env - bootstrap.sh generates one}
       # Sized for an 8-16GB box that also runs PyTorch. Not a data warehouse.
       POSTGRES_INITDB_ARGS: "--data-checksums"
     command:
@@ -96,7 +97,11 @@ services:
       DANOS_UI_PASSWORD_HASH: ${DANOS_UI_PASSWORD_HASH:?run ./scripts/set-ui-password.sh - the surfaces refuse to serve without one}
       DANOS_UI_SESSION_SECRET: ${DANOS_UI_SESSION_SECRET:?run ./scripts/set-ui-password.sh}
       DANOS_UI_SECURE_COOKIE: ${DANOS_UI_SECURE_COOKIE:-}
-      DANOS_DB_URL: postgresql://${DANOS_DB_USER:-danos}:${DANOS_DB_PASSWORD}@timescale:5432/${DANOS_DB_NAME:-danos}
+      # The narrow admin role: INSERT on control_commands, SELECT on the desk's
+      # own assessment. This container previously carried the full `danos`
+      # credential and never used it - a write-everything password sitting in
+      # the process whose job is serving HTML.
+      DANOS_ADMIN_DSN: postgresql://danos_admin:${DANOS_ADMIN_PASSWORD}@timescale:5432/${DANOS_DB_NAME:-danos}
     volumes:
       # Master key mounted READ-ONLY from the host, outside the image.
       # Not in the image, not in the repo, not in backups.

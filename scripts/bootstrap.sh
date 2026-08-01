@@ -148,6 +148,7 @@ backfill_env
 
 gen_password DANOS_DB_PASSWORD
 gen_password DANOS_DASHBOARD_PASSWORD
+gen_password DANOS_ADMIN_PASSWORD
 gen_password DANOS_MT5_TOKEN
 chmod 600 .env
 

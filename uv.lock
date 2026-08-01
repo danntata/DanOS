@@ -240,6 +240,7 @@ name = "danos-config"
 version = "0.1.0"
 source = { editable = "services/config" }
 dependencies = [
+    { name = "asyncpg" },
     { name = "danos-contracts" },
     { name = "danos-webauth" },
     { name = "fastapi" },
@@ -251,6 +252,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "asyncpg", specifier = ">=0.30" },
     { name = "danos-contracts", editable = "packages/contracts" },
     { name = "danos-webauth", editable = "packages/webauth" },
     { name = "fastapi", specifier = ">=0.115" },

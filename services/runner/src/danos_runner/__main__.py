@@ -44,6 +44,7 @@ from danos_desk import (
     reconcile,
 )
 
+from danos_runner.control import ControlLoop, PostgresControl
 from danos_runner.forecast_client import HttpForecastClient
 from danos_runner.pipeline import Pipeline, PipelineConfig
 from danos_runner.scheduler import Scheduler
@@ -236,14 +237,25 @@ async def main() -> int:
         cadence_seconds=int(os.environ.get("DANOS_CADENCE_SECONDS", "900")),
     )
 
+    # The control plane, on its OWN clock and its own task. Not folded into the
+    # tick: the scheduler skips the tick entirely when the market is closed, so
+    # a kill issued on a Saturday would sit unapplied until Monday - and the
+    # tick cadence is 900s besides. A kill switch you wait fifteen minutes for
+    # is a request, not a switch.
+    control = ControlLoop(desk, PostgresControl(store.pool))
+
     # SIGTERM finishes the tick in flight rather than dropping it. Stopping
     # mid-cycle could leave a snapshot published with no decision recorded
     # against it - a gap that reads, months later, exactly like a decision we
     # cannot account for.
+    def stop_everything() -> None:
+        scheduler.request_stop()
+        control.request_stop()
+
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         with contextlib.suppress(NotImplementedError):
-            loop.add_signal_handler(sig, scheduler.request_stop)
+            loop.add_signal_handler(sig, stop_everything)
 
     log.info(
         "runner up: %s symbols, %ss cadence, mode=%s",
@@ -251,12 +263,25 @@ async def main() -> int:
         scheduler._cadence,  # noqa: SLF001
         desk.runtime.mode.value,
     )
-    stats = await scheduler.run()
+    control_task = asyncio.create_task(control.run(), name="control")
+    try:
+        stats = await scheduler.run()
+    finally:
+        # The control loop outlives the trading loop by a moment on purpose:
+        # if the scheduler died on an exception, a kill sitting in the queue
+        # should still be drained before the process goes.
+        control.request_stop()
+        with contextlib.suppress(asyncio.CancelledError):
+            await control_task
+
     log.info(
-        "runner stopped after %s ticks (%s failed, %s overran)",
+        "runner stopped after %s ticks (%s failed, %s overran); "
+        "control applied %s command(s), refused %s",
         stats.ticks,
         stats.failures,
         stats.overruns,
+        control.stats.applied,
+        control.stats.refused,
     )
 
     await redis.close()
