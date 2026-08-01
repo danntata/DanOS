@@ -41,6 +41,7 @@ class ForecastClient(Protocol):
         timeframe: str,
         horizon_bars: int,
         sample_count: int,
+        trace_id: str,
     ) -> KronosForecast: ...
 
 
@@ -57,6 +58,7 @@ class HttpForecastClient:
         timeframe: str,
         horizon_bars: int,
         sample_count: int,
+        trace_id: str,
     ) -> KronosForecast:
         payload = {
             "snapshot_id": snapshot_id,
@@ -64,6 +66,10 @@ class HttpForecastClient:
             "timeframe": timeframe,
             "horizon_bars": horizon_bars,
             "sample_count": sample_count,
+            # THE CALLER'S TRACE, carried across the process boundary. The
+            # forecast service used to mint its own, which is how one decision
+            # ended up with a different trace id at every stage.
+            "trace_id": trace_id,
         }
         try:
             if self._client is not None:

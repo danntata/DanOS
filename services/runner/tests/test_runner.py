@@ -20,7 +20,7 @@ from danos_contracts import (
     Mandate,
     SymbolRule,
 )
-from danos_contracts.events import ConsensusScore, KronosForecast
+from danos_contracts.events import ConsensusScore, KronosForecast, MarketSnapshot
 from danos_data.ports import FakeBus, FakeStore
 from danos_data.providers import Candle, FakeProvider
 from danos_data.service import DataService, SymbolSpec
@@ -89,6 +89,9 @@ class StubForecastClient:
         self.fail_symbols = fail_symbols or set()
         self.fail_all = fail_all
         self.calls: list[str] = []
+        # What trace the pipeline handed us, per symbol. Recorded so a test can
+        # assert the chain is joined rather than merely that a call happened.
+        self.traces: dict[str, str] = {}
 
     async def forecast(
         self,
@@ -98,8 +101,10 @@ class StubForecastClient:
         timeframe: str,
         horizon_bars: int,
         sample_count: int,
+        trace_id: str,
     ) -> KronosForecast:
         self.calls.append(symbol)
+        self.traces[symbol] = trace_id
         if self.fail_all or symbol in self.fail_symbols:
             msg = f"{symbol}: forecast service returned HTTP 503"
             raise ForecastUnavailable(msg)
@@ -567,3 +572,76 @@ class TestEveryDecisionIsRecorded:
 
         published = [s for s, _ in bus.published if s == ConsensusScore.EVENT]
         assert len(published) == result.consensus
+
+
+class TestOneDecisionHasOneTrace:
+    """Every stage minted its own trace id. One decision produced three
+    unrelated ids - snapshot, forecast, consensus - and the desk minted a
+    fourth when the pipeline did not pass one.
+
+    Nothing failed. Each event was written, each id was valid, and the audit
+    log looked complete. But `danos trace <id>` could only ever return a
+    single event, and the dashboard's trace drawer showed a decision with
+    nothing before or after it. The trace id existed and joined nothing.
+    """
+
+    async def test_the_forecast_inherits_the_snapshots_trace(
+        self, tmp_path: Path
+    ) -> None:
+        pipeline, bus, _, fc = await build(tmp_path)
+        await pipeline.tick(now=OPEN)
+
+        snapshots = {
+            e.payload.symbol: e.trace_id
+            for s, e in bus.published
+            if s == MarketSnapshot.EVENT
+        }
+        assert snapshots
+        for symbol, trace in snapshots.items():
+            assert fc.traces[symbol] == trace, f"{symbol} forecast started a new chain"
+
+    async def test_the_consensus_carries_it_too(self, tmp_path: Path) -> None:
+        pipeline, bus, _, _ = await build(tmp_path)
+        await pipeline.tick(now=OPEN)
+
+        snapshots = {
+            e.payload.symbol: e.trace_id
+            for s, e in bus.published
+            if s == MarketSnapshot.EVENT
+        }
+        scores = {
+            e.payload.symbol: e.trace_id
+            for s, e in bus.published
+            if s == ConsensusScore.EVENT
+        }
+        assert scores
+        for symbol, trace in scores.items():
+            assert trace == snapshots[symbol]
+
+    async def test_the_whole_chain_shares_ONE_id_per_symbol(
+        self, tmp_path: Path
+    ) -> None:
+        """The property in one assertion: for a given symbol, every event this
+        tick produced carries the same trace."""
+        pipeline, bus, _, _ = await build(tmp_path, symbols=("XAUUSD", "EURUSD"))
+        await pipeline.tick(now=OPEN)
+
+        by_symbol: dict[str, set[str]] = {}
+        for _stream, env in bus.published:
+            symbol = getattr(env.payload, "symbol", None)
+            if symbol is None:
+                continue
+            by_symbol.setdefault(symbol, set()).add(env.trace_id)
+
+        assert by_symbol
+        for symbol, traces in by_symbol.items():
+            assert len(traces) == 1, f"{symbol} spread across {len(traces)} traces: {traces}"
+
+    async def test_two_symbols_do_NOT_share_a_trace(self, tmp_path: Path) -> None:
+        """A trace identifies one decision, not one tick. Sharing an id across
+        symbols would make `danos trace` return every symbol's reasoning at
+        once, which is the same as returning none of it."""
+        pipeline, bus, _, fc = await build(tmp_path, symbols=("XAUUSD", "EURUSD"))
+        await pipeline.tick(now=OPEN)
+
+        assert len(set(fc.traces.values())) == len(fc.traces) >= 2

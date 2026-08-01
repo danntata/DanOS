@@ -66,6 +66,9 @@ class ForecastSpec:
     timeframe: str = "5m"
     horizon_bars: int = 12
     sample_count: int = 30
+    # Inherited from whoever asked. None means nobody upstream had one - a
+    # direct curl, a backfill - not "start a fresh chain here".
+    trace_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.horizon_bars <= 0:
@@ -154,7 +157,11 @@ class ForecastService:
     async def _run_symbol(
         self, spec: ForecastSpec, ts: datetime, result: CycleResult
     ) -> KronosForecast | None:
-        trace_id = new_trace()
+        # INHERIT, never mint, when the caller supplied one. Minting here gave
+        # the forecast a different trace id from the snapshot it was computed
+        # from, so the two halves of one decision could not be joined - and
+        # `danos trace` would show a forecast that came from nowhere.
+        trace_id = spec.trace_id or new_trace()
 
         try:
             candles = await self._store.fetch_snapshot(spec.snapshot_id)

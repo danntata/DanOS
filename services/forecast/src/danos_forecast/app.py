@@ -44,6 +44,9 @@ class ForecastRequest(BaseModel):
     snapshot_id: str
     symbol: str
     timeframe: str = "5m"
+    # Optional so a manual curl still works, but the runner ALWAYS sends it.
+    # Absent means "nobody upstream had one", not "start a new chain here".
+    trace_id: str | None = None
     horizon_bars: int = Field(default=12, gt=0)
     sample_count: int = Field(
         default=30,
@@ -99,6 +102,7 @@ def create_app(service: ForecastService | None = None) -> FastAPI:
             timeframe=req.timeframe,
             horizon_bars=req.horizon_bars,
             sample_count=req.sample_count,
+            trace_id=req.trace_id,
         )
         event = await _svc().forecast_one(spec)
         if event is None:

@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from danos_contracts import ConsensusOutcome, Envelope, new_trace
+from danos_contracts import ConsensusOutcome, Envelope
 from danos_contracts.events import ConsensusScore, KronosForecast
 from danos_data.ports import SnapshotBus
 from danos_data.providers import ProviderError, infer_asset_class
@@ -165,6 +165,11 @@ class Pipeline:
         # stale and get refused, while in production the two agree closely
         # enough that the mistake never shows up. Age is a real-time question.
         forecast_started = datetime.now(UTC)
+        # snapshot_id -> trace, from the stage that minted it. Keyed by symbol
+        # below so the decision stage can find it again after ranking has
+        # reordered and dropped candidates.
+        traces = data_cycle.traces
+        trace_by_symbol = {s.symbol: traces[s.snapshot_id] for s in data_cycle.snapshots}
         forecasts: list[KronosForecast] = []
         for snap in data_cycle.snapshots:
             try:
@@ -174,6 +179,10 @@ class Pipeline:
                     timeframe=snap.timeframe,
                     horizon_bars=self._config.horizon_bars,
                     sample_count=self._config.sample_count,
+                    # The snapshot's own trace, carried forward. Every stage
+                    # used to mint its own, so one decision produced three
+                    # unrelated ids and no chain could be reconstructed.
+                    trace_id=traces[snap.snapshot_id],
                 )
             except ForecastUnavailable as exc:
                 # One symbol failing is staleness, not a dead tick. The forecast
@@ -204,7 +213,7 @@ class Pipeline:
         )
         result.consensus = len(decision.scores)
         result.notes.extend(decision.notes)
-        await self._publish_scores(decision.scores)
+        await self._publish_scores(decision.scores, trace_by_symbol)
 
         # ── 4. desk ──────────────────────────────────────────────────────────
         by_symbol = {f.symbol: f for f in forecasts}
@@ -212,11 +221,19 @@ class Pipeline:
             # Every score came from a forecast we just made, so the lookup
             # cannot miss. Indexing rather than .get() keeps it that way: a
             # silent `continue` here would drop a decision without a trace.
-            await self._submit(score, by_symbol[score.symbol], forecast_started, result)
+            await self._submit(
+                score,
+                by_symbol[score.symbol],
+                forecast_started,
+                result,
+                trace_by_symbol[score.symbol],
+            )
 
         return result
 
-    async def _publish_scores(self, scores: Sequence[ConsensusScore]) -> None:
+    async def _publish_scores(
+        self, scores: Sequence[ConsensusScore], trace_by_symbol: dict[str, str]
+    ) -> None:
         """Record every consensus, INCLUDING the vetoed ones.
 
         consensus.score.v1 was defined in contracts, read by the shadow
@@ -245,7 +262,13 @@ class Pipeline:
         for score in scores:
             await self._bus.publish(
                 ConsensusScore.EVENT,
-                Envelope.wrap(score, trace_id=new_trace(), producer=PRODUCER),
+                Envelope.wrap(
+                    score,
+                    # The trace this symbol's snapshot was minted under, so the
+                    # decision joins the bars it was made from.
+                    trace_id=trace_by_symbol[score.symbol],
+                    producer=PRODUCER,
+                ),
             )
 
     async def _submit(
@@ -254,6 +277,7 @@ class Pipeline:
         forecast: KronosForecast,
         forecast_started: datetime,
         result: TickResult,
+        trace_id: str,
     ) -> None:
         # A vetoed consensus never reaches the desk. The divergence rule already
         # decided, and that decision is already recorded; re-submitting would
@@ -284,6 +308,11 @@ class Pipeline:
             # had been silent for an hour still looked fresh, and
             # BRIDGE_STALENESS could never fire.
             bridge_staleness_seconds=_bridge_staleness(self._broker),
+            # The same trace the bars, the forecast and the decision carry.
+            # DeskService falls back to new_trace() when this is omitted, so
+            # leaving it off did not fail - it just quietly started a fresh
+            # chain at the last stage, where the fill is.
+            trace_id=trace_id,
         )
         if outcome.traded:
             result.traded += 1

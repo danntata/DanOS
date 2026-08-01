@@ -73,6 +73,14 @@ class CycleResult:
     # our own cycle.
     snapshots: list[MarketSnapshot] = field(default_factory=list)
 
+    # snapshot_id -> the trace this symbol's cycle was minted under.
+    #
+    # HANDED BACK RATHER THAN RE-DERIVED. The trace lives in the envelope, not
+    # in MarketSnapshot, so without this the next stage cannot know it and mints
+    # its own - which is exactly what every stage did. One decision produced
+    # three unrelated trace ids and `danos trace` could never show a chain.
+    traces: dict[str, str] = field(default_factory=dict)
+
     # Which symbols went stale, not just how many. A count tells the operator
     # something is wrong; the names tell them what.
     stale_symbols: list[str] = field(default_factory=list)
@@ -149,6 +157,8 @@ class DataService:
         return result
 
     async def _run_symbol(self, spec: SymbolSpec, ts: datetime, result: CycleResult) -> None:
+        # THE ONE PLACE A DECISION'S TRACE IS BORN. Every stage downstream
+        # inherits it; none of them mint their own.
         trace_id = new_trace()
 
         try:
@@ -205,6 +215,7 @@ class DataService:
         )
         result.published += 1
         result.snapshots.append(snapshot)
+        result.traces[snapshot.snapshot_id] = trace_id
 
     async def _handle_stale(
         self, spec: SymbolSpec, trace_id: str, reason: str, result: CycleResult

@@ -221,3 +221,37 @@ class TestSpecValidation:
     def test_a_zero_horizon_is_refused(self) -> None:
         with pytest.raises(ValueError, match="horizon_bars"):
             ForecastSpec(symbol="XAUUSD", snapshot_id="s", horizon_bars=0)
+
+
+class TestTheTraceIsInherited:
+    """The forecast used to mint its own trace id, so a forecast and the
+    snapshot it was computed FROM could never be joined. Nothing failed: both
+    events were written and both ids were valid. `danos trace` simply returned
+    one event and stopped."""
+
+    async def test_the_callers_trace_is_used(self) -> None:
+        svc, _, bus = service()
+        await svc.run_cycle(
+            [ForecastSpec(symbol="XAUUSD", snapshot_id="snap-1", trace_id="trace-from-bars")]
+        )
+        traces = [e.trace_id for s, e in bus.published if s == FORECAST_STREAM]
+        assert traces == ["trace-from-bars"]
+
+    async def test_a_stale_event_carries_it_too(self) -> None:
+        """The failure path is the one an operator traces. A staleness event
+        on a fresh id is unreachable from the snapshot that caused it."""
+        svc, _, bus = service()
+        await svc.run_cycle(
+            [ForecastSpec(symbol="XAUUSD", snapshot_id="missing", trace_id="trace-from-bars")]
+        )
+        traces = [e.trace_id for s, e in bus.published if s == STALE_STREAM]
+        assert traces == ["trace-from-bars"]
+
+    async def test_no_trace_supplied_still_mints_one(self) -> None:
+        """A direct curl or a backfill has no upstream. That is genuinely a new
+        chain, and it must still be traceable rather than empty."""
+        svc, _, bus = service()
+        await svc.run_cycle([ForecastSpec(symbol="XAUUSD", snapshot_id="snap-1")])
+        traces = [e.trace_id for s, e in bus.published if s == FORECAST_STREAM]
+        assert len(traces) == 1
+        assert traces[0]
