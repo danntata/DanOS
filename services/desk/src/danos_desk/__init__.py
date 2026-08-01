@@ -14,6 +14,13 @@ from danos_desk.demotion import (
     apply_demotion,
     evaluate,
 )
+from danos_desk.notify import (
+    Alert,
+    Notifier,
+    NullNotifier,
+    TelegramNotifier,
+    build_notifier,
+)
 from danos_desk.reconcile import (
     DeskBelief,
     ReconciliationGate,
@@ -25,6 +32,11 @@ from danos_desk.service import CycleOutcome, DeskRuntime, DeskService
 __version__ = "0.1.0"
 
 __all__ = [
+    "build_notifier",
+    "TelegramNotifier",
+    "NullNotifier",
+    "Notifier",
+    "Alert",
     "CycleOutcome",
     "DemotionThresholds",
     "DeskBelief",

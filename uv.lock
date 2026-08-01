@@ -333,6 +333,7 @@ dependencies = [
     { name = "danos-broker" },
     { name = "danos-contracts" },
     { name = "danos-data" },
+    { name = "httpx" },
 ]
 
 [package.metadata]
@@ -340,6 +341,7 @@ requires-dist = [
     { name = "danos-broker", editable = "services/broker" },
     { name = "danos-contracts", editable = "packages/contracts" },
     { name = "danos-data", editable = "services/data" },
+    { name = "httpx", specifier = ">=0.27" },
 ]
 
 [[package]]

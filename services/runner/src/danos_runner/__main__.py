@@ -40,6 +40,7 @@ from danos_desk import (
     DeskService,
     ModeWAL,
     ReconciliationGate,
+    build_notifier,
     reconcile,
 )
 
@@ -198,6 +199,10 @@ async def main() -> int:
             max_forecast_age_seconds=900.0,
         ),
         max_dispersion=float(os.environ.get("DANOS_MAX_DISPERSION", "0.10")),
+        # Demotions and kill switches get pushed. Fills do not - they
+        # belong on the dashboard, and a stream that pushes everything
+        # is one you learn to ignore.
+        notifier=build_notifier(vault.get),
     )
 
     pipeline = Pipeline(

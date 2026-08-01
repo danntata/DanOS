@@ -65,6 +65,7 @@ from danos_desk.demotion import (
     apply_demotion,
     evaluate,
 )
+from danos_desk.notify import Alert, Notifier, NullNotifier
 from danos_desk.reconcile import ReconciliationGate
 
 log = logging.getLogger("danos.desk")
@@ -122,6 +123,7 @@ class DeskService:
         wal: ModeWAL,
         thresholds: DemotionThresholds,
         max_dispersion: float,
+        notifier: Notifier | None = None,
     ) -> None:
         self._broker = broker
         self._bus = bus
@@ -130,6 +132,9 @@ class DeskService:
         self._gate = gate
         self._wal = wal
         self._thresholds = thresholds
+        # NullNotifier, not None: an alert with nowhere to go still gets
+        # logged at warning, so silence is attributable.
+        self._notifier = notifier or NullNotifier()
         self._max_dispersion = max_dispersion
 
     # ── the loop ────────────────────────────────────────────────────────────
@@ -239,6 +244,11 @@ class DeskService:
             # Never retried, never softened. The bridge is pointed at the wrong
             # account and the only safe action is to stop.
             self.runtime.kill_switch_active = True
+            await self._notify(
+                Alert.KILL_SWITCH,
+                "KILL SWITCH engaged",
+                "the desk has stopped. Nothing further will be sent until it is cleared by hand.",
+            )
             self.runtime.orders_rejected += 1
             log.exception("ACCOUNT MISMATCH - kill switch engaged")
             return CycleOutcome(halted=True, detail="account mismatch; kill switch engaged")
@@ -321,6 +331,14 @@ class DeskService:
         )
 
     # ── demotion ────────────────────────────────────────────────────────────
+    async def _notify(self, alert: Alert, title: str, detail: str) -> None:
+        """Never raises. An alert that fails must not unwind a demotion that
+        has already been written to the WAL."""
+        try:
+            await self._notifier.send(alert, title, detail)
+        except Exception:  # noqa: BLE001 - the alert is a copy, not the record
+            log.warning("notifier raised; the demotion itself is unaffected", exc_info=True)
+
     async def _maybe_demote(
         self, forecast_age_seconds: float, bridge_staleness_seconds: float, trace: str
     ) -> ExecutionMode | None:
@@ -367,6 +385,16 @@ class DeskService:
             },
             while_orphaned=orphaned,
         )
+        # The alert is a COPY. The WAL already holds the truth, so a Telegram
+        # outage costs the notification and not the demotion.
+        await self._notify(
+            Alert.DEMOTION,
+            f"Desk demoted: {previous.value} -> {r.mode.value}",
+            f"trigger {trigger.value}"
+            + (" (while orphaned)" if orphaned else "")
+            + f"\nequity {r.equity}, realised today {r.realised_pnl_today}",
+        )
+
         # Best effort: the WAL already holds the truth.
         try:
             await self._publish(MODE_STREAM, transition, trace)
