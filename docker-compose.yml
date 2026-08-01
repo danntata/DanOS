@@ -28,6 +28,9 @@ services:
       POSTGRES_DB: ${DANOS_DB_NAME:-danos}
       POSTGRES_USER: ${DANOS_DB_USER:-danos}
       POSTGRES_PASSWORD: ${DANOS_DB_PASSWORD:?set in .env - bootstrap.sh generates one}
+      # Read by db/migrations/004 via psql \getenv, so the read-only role's
+      # password never has to live in a committed file.
+      DANOS_DASHBOARD_PASSWORD: ${DANOS_DASHBOARD_PASSWORD:?set in .env - bootstrap.sh generates one}
       # Sized for an 8-16GB box that also runs PyTorch. Not a data warehouse.
       POSTGRES_INITDB_ARGS: "--data-checksums"
     command:
@@ -121,6 +124,33 @@ services:
     deploy:
       resources:
         limits: { memory: 256M }
+
+  dashboard:
+    <<: [*restart, *logging]
+    build:
+      context: .
+      dockerfile: services/dashboard/Dockerfile
+    environment:
+      # A READ-ONLY role (db/migrations/004). The route table has no mutating
+      # verb and a test enforces that; this grant is the second lock.
+      DANOS_DASHBOARD_DSN: postgresql://danos_dashboard:${DANOS_DASHBOARD_PASSWORD}@timescale:5432/${DANOS_DB_NAME:-danos}
+    ports:
+      - "${DANOS_BIND:-127.0.0.1}:${DANOS_DASHBOARD_PORT:-8090}:8090"
+    depends_on:
+      timescale: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8090/health').status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    deploy:
+      resources:
+        limits: { memory: 192M }
 
   ollama:
     <<: *logging
