@@ -166,4 +166,10 @@ def build_notifier(get: Callable[[str], str | None]) -> Notifier:
         )
         raise ValueError(msg)
 
+    # SAY SO OUT LOUD. The absent case warns; without this the configured case
+    # is silent, so "alerts are on" and "the warning scrolled past an hour ago"
+    # look identical in a log. The chat id is not a secret - it is the
+    # destination, and an operator checking whether alerts will reach THEM
+    # needs to see which channel was chosen.
+    log.info("Telegram alerts ON, chat %s - demotions and kill switches push here", chat_id)
     return TelegramNotifier(token, chat_id)

@@ -16,6 +16,11 @@ dependencies = [
 # NOTE: danos-forecast is deliberately NOT a dependency. The runner talks to the
 # forecast service over HTTP precisely so it does not carry torch.
 
+[project.scripts]
+# `danos trace <id>`. The subcommand shape leaves room for the next verb
+# without renaming this one.
+danos = "danos_runner.cli:main"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
