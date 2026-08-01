@@ -29,11 +29,31 @@ start_xvfb() {
   rm -f "/tmp/.X${DISPLAY#:}-lock" "/tmp/.X11-unix/X${DISPLAY#:}" 2>/dev/null || true
   log "starting Xvfb on ${DISPLAY}"
   Xvfb "${DISPLAY}" -screen 0 1280x900x24 -nolisten tcp &
-  for _ in $(seq 1 20); do
-    xdpyinfo -display "${DISPLAY}" >/dev/null 2>&1 && { log "Xvfb ready"; return; }
+  local xvfb_pid=$!
+
+  # Readiness = the X socket exists AND the server is still alive.
+  #
+  # This used to probe with `xdpyinfo`, which is in x11-utils and IS NOT
+  # INSTALLED in this image. The check could therefore never pass: Xvfb came up
+  # perfectly, the probe failed 20 times, the entrypoint exited, restart:
+  # unless-stopped brought it back, and the previous run's lock file made the
+  # NEXT start fail for real. The logs blamed X for a missing package.
+  #
+  # Testing the socket needs no extra binary and checks the thing that actually
+  # matters - that a client could connect.
+  local sock="/tmp/.X11-unix/X${DISPLAY#:}"
+  for _ in $(seq 1 30); do
+    if [[ -S "${sock}" ]]; then
+      log "Xvfb ready (${sock})"
+      return
+    fi
+    if ! kill -0 "${xvfb_pid}" 2>/dev/null; then
+      log "FAILED: Xvfb exited during startup. Re-run with: docker compose --profile mt5 logs mt5-bridge"
+      exit 1
+    fi
     sleep 1
   done
-  log "FAILED: Xvfb did not come up on ${DISPLAY}"; exit 1
+  log "FAILED: Xvfb did not create ${sock} after 30s"; exit 1
 }
 
 start_vnc() {
