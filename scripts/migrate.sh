@@ -34,6 +34,7 @@ DB_NAME="${DANOS_DB_NAME:-danos}"
 : "${DANOS_DB_PASSWORD:?DANOS_DB_PASSWORD is not set in .env}"
 : "${DANOS_DASHBOARD_PASSWORD:?DANOS_DASHBOARD_PASSWORD is not set in .env - bootstrap.sh generates it}"
 : "${DANOS_ADMIN_PASSWORD:?DANOS_ADMIN_PASSWORD is not set in .env - bootstrap.sh generates it}"
+: "${DANOS_MCP_PASSWORD:?DANOS_MCP_PASSWORD is not set in .env - bootstrap.sh generates it}"
 
 echo ""
 echo "DanOS migrations"
@@ -47,6 +48,7 @@ psql_run() {
     -e PGPASSWORD="$DANOS_DB_PASSWORD" \
     -e DANOS_DASHBOARD_PASSWORD="$DANOS_DASHBOARD_PASSWORD" \
     -e DANOS_ADMIN_PASSWORD="$DANOS_ADMIN_PASSWORD" \
+    -e DANOS_MCP_PASSWORD="$DANOS_MCP_PASSWORD" \
     timescale psql -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 "$@"
 }
 

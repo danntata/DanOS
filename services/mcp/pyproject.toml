@@ -1,0 +1,21 @@
+[project]
+name = "danos-mcp"
+version = "0.1.0"
+description = "Read-only MCP surfaces over the DanOS event log"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "danos-contracts",
+    "mcp>=1.2",
+    "asyncpg>=0.30",
+    "httpx>=0.28",
+]
+
+[tool.uv.sources]
+danos-contracts = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/danos_mcp"]

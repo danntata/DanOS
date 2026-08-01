@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import StrEnum
+from typing import Protocol, runtime_checkable
 
 log = logging.getLogger("danos.decision.governor")
 
@@ -74,6 +75,30 @@ class ModelPricing:
         return (
             Decimal(tokens_in) * self.input_per_mtok + Decimal(tokens_out) * self.output_per_mtok
         ) / Decimal(1_000_000)
+
+
+@runtime_checkable
+class SpendStore(Protocol):
+    """Where the ledger goes so it survives a restart.
+
+    A Protocol, so the governor stays pure and testable with no database - and
+    so the runner can inject the same Timescale pool everything else uses.
+    """
+
+    async def today_total(self, day: date) -> tuple[Decimal, int]:  # pragma: no cover
+        """(spent_usd, debates) already recorded for `day`."""
+        ...
+
+    async def record(  # pragma: no cover
+        self,
+        *,
+        trace_id: str,
+        model: str,
+        tokens_in: int,
+        tokens_out: int,
+        usd_est: Decimal,
+        usd_actual: Decimal | None,
+    ) -> None: ...
 
 
 @dataclass
@@ -146,6 +171,32 @@ class TokenGovernor:
         self.typical_debate_cost = typical_debate_cost_usd
         self.soft_cap_pct = soft_cap_pct
         self.ledger = SpendLedger(day=(now or datetime.now(UTC)).date())
+        self._store: SpendStore | None = None
+
+    async def load(self, store: SpendStore) -> None:
+        """Restore today's spend from durable storage.
+
+        WITHOUT THIS THE CAP RESETS ON EVERY RESTART. The ledger is in memory;
+        `TokenGovernor` is constructed fresh in the runner's main(), so a
+        crash-looping process got a full daily budget on each attempt. The
+        financial circuit breaker was defeated by a restart loop - and this
+        codebase watched the runner restart-loop twice today, on a missing
+        mandate and on a read-only vault mount.
+
+        Called BEFORE the first grant, and it does not clear anything: a
+        failure to load must not present as a fresh budget.
+        """
+        self._store = store
+        spent, debates = await store.today_total(self.ledger.day)
+        self.ledger.spent_usd = spent
+        self.ledger.debates = debates
+        log.info(
+            "budget restored for %s: $%s over %s debate(s), $%s remaining",
+            self.ledger.day,
+            spent,
+            debates,
+            self.remaining_usd,
+        )
 
     # ── state ───────────────────────────────────────────────────────────────
     @property
@@ -239,6 +290,43 @@ class TokenGovernor:
             remaining_usd=self.remaining_usd,
             detail="granted",
         )
+
+    async def settle_and_record(
+        self,
+        *,
+        trace_id: str,
+        model: str,
+        actual_tokens_in: int,
+        actual_tokens_out: int,
+    ) -> Decimal:
+        """settle(), then persist. The durable half of the ledger.
+
+        Recording FAILS SOFT: a database hiccup must not turn a completed
+        debate into an exception on the trading path. But it logs loudly,
+        because unrecorded spend is spend the cap will not see after a restart.
+        """
+        estimate = self.ledger.estimates[-1] if self.ledger.estimates else Decimal(0)
+        correction = self.settle(
+            actual_tokens_in=actual_tokens_in, actual_tokens_out=actual_tokens_out
+        )
+        if self._store is None:
+            return correction
+        try:
+            await self._store.record(
+                trace_id=trace_id,
+                model=model,
+                tokens_in=actual_tokens_in,
+                tokens_out=actual_tokens_out,
+                usd_est=estimate,
+                usd_actual=estimate + correction,
+            )
+        except Exception:  # noqa: BLE001 - never break the tick over bookkeeping
+            log.exception(
+                "FAILED TO RECORD SPEND for %s - this debate will be invisible "
+                "to the cap after a restart",
+                trace_id,
+            )
+        return correction
 
     def settle(self, *, actual_tokens_in: int, actual_tokens_out: int) -> Decimal:
         """Reconcile a completed debate against its reservation.

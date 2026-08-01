@@ -49,6 +49,7 @@ from danos_runner.control import ControlLoop, PostgresControl
 from danos_runner.forecast_client import HttpForecastClient
 from danos_runner.pipeline import Pipeline, PipelineConfig
 from danos_runner.scheduler import Scheduler
+from danos_runner.spend_store import PostgresSpendStore
 
 log = logging.getLogger("danos.runner")
 
@@ -254,21 +255,42 @@ async def main() -> int:
         notifier=build_notifier(vault.get),
     )
 
+    governor = TokenGovernor(
+        pricing=ModelPricing(
+            input_per_mtok=Decimal(os.environ.get("DANOS_LLM_IN_PER_MTOK", "3")),
+            output_per_mtok=Decimal(os.environ.get("DANOS_LLM_OUT_PER_MTOK", "15")),
+        ),
+        hard_cap_usd_per_day=Decimal(os.environ.get("DANOS_TOKEN_CAP_USD", "1.00")),
+        per_debate_ceiling_usd=Decimal(os.environ.get("DANOS_DEBATE_CEILING_USD", "0.30")),
+        typical_debate_cost_usd=Decimal(os.environ.get("DANOS_TYPICAL_DEBATE_USD", "0.05")),
+    )
+
+    # THE BUDGET, RESTORED BEFORE THE FIRST GRANT.
+    #
+    # The ledger lives in memory and this process builds a fresh governor on
+    # every start, so without this a restart handed back a full daily cap. A
+    # crash-looping runner could spend the budget once per restart, which is
+    # not a cap at all - and this process crash-looped twice in one afternoon,
+    # on a missing mandate and on a read-only vault mount.
+    #
+    # A read failure is FATAL rather than a warning. The failure mode of
+    # continuing is "the circuit breaker is open and nobody knows", which is
+    # precisely the state it exists to prevent.
+    try:
+        await governor.load(PostgresSpendStore(store.pool))
+    except Exception as exc:
+        raise SystemExit(
+            f"FATAL: could not restore today's token spend ({type(exc).__name__}). "
+            f"Refusing to start with a budget that may already be spent."
+        ) from exc
+
     pipeline = Pipeline(
         data=data,
         bus=bus,
         forecaster=HttpForecastClient(forecast_url),
         desk=desk,
         broker=broker,
-        governor=TokenGovernor(
-            pricing=ModelPricing(
-                input_per_mtok=Decimal(os.environ.get("DANOS_LLM_IN_PER_MTOK", "3")),
-                output_per_mtok=Decimal(os.environ.get("DANOS_LLM_OUT_PER_MTOK", "15")),
-            ),
-            hard_cap_usd_per_day=Decimal(os.environ.get("DANOS_TOKEN_CAP_USD", "1.00")),
-            per_debate_ceiling_usd=Decimal(os.environ.get("DANOS_DEBATE_CEILING_USD", "0.30")),
-            typical_debate_cost_usd=Decimal(os.environ.get("DANOS_TYPICAL_DEBATE_USD", "0.05")),
-        ),
+        governor=governor,
         council=_council(vault.get),
         config=PipelineConfig(
             max_dispersion=float(os.environ.get("DANOS_MAX_DISPERSION", "0.10")),

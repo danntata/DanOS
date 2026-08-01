@@ -14,6 +14,7 @@ dependencies = [
     "danos-decision",
     "danos-dashboard",
     "danos-runner",
+    "danos-mcp",
 ]
 
 # Host Python may be newer, but PyTorch (forecast service) tracks 3.12.
@@ -31,6 +32,7 @@ members = [
     "services/decision",
     "services/dashboard",
     "services/runner",
+    "services/mcp",
     "strategies/slk",
 ]
 
@@ -45,6 +47,7 @@ danos-desk = { workspace = true }
 danos-decision = { workspace = true }
 danos-dashboard = { workspace = true }
 danos-runner = { workspace = true }
+danos-mcp = { workspace = true }
 danos-slk = { workspace = true }
 
 [dependency-groups]
@@ -102,7 +105,7 @@ explicit_package_bases = true
 # `packages.contracts.src.danos_contracts.enums` and collides with the
 # installed package; without ".", the several tests/conftest.py files all
 # resolve as bare `conftest` and mypy refuses to check ANYTHING at all.
-mypy_path = "packages/contracts/src:packages/webauth/src:strategies/slk/src:services/config/src:services/data/src:services/forecast/src:services/broker/src:services/desk/src:services/decision/src:services/dashboard/src:services/runner/src:services/decision/tests:services/broker/tests:."
+mypy_path = "packages/contracts/src:packages/webauth/src:strategies/slk/src:services/config/src:services/data/src:services/forecast/src:services/broker/src:services/desk/src:services/decision/src:services/dashboard/src:services/runner/src:services/mcp/src:services/decision/tests:services/broker/tests:."
 warn_unreachable = true
 # rpyc_server.py imports rpyc and MetaTrader5 at MODULE scope, and neither
 # resolves on the host doing the checking. bridge_server.py deliberately does

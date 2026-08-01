@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -374,3 +374,118 @@ class TestConsensusBuild:
         assert c.outcome is ConsensusOutcome.KRONOS_ONLY
         assert c.size_multiplier > 0
         assert c.narrative_confidence is None
+
+
+class FakeSpendStore:
+    """Records what was persisted, and can be preloaded with a prior day."""
+
+    def __init__(self, spent: Decimal = Decimal(0), debates: int = 0) -> None:
+        self.spent = spent
+        self.debates = debates
+        self.recorded: list[dict[str, object]] = []
+        self.fail_record = False
+
+    async def today_total(self, day: date) -> tuple[Decimal, int]:
+        return self.spent, self.debates
+
+    async def record(self, **kw: object) -> None:
+        if self.fail_record:
+            msg = "database is down"
+            raise RuntimeError(msg)
+        self.recorded.append(kw)
+
+
+class TestTheCapSurvivesARestart:
+    """The ledger is in memory and the runner builds a fresh governor on every
+    start. Without restoring, a crash-looping process got a FULL DAILY BUDGET
+    on each attempt - the financial circuit breaker defeated by a restart loop.
+
+    This is not hypothetical: the runner crash-looped twice in one afternoon,
+    on a missing mandate and on a read-only vault mount.
+    """
+
+    async def test_a_restored_governor_knows_what_was_already_spent(self) -> None:
+        gov = make_governor(hard_cap_usd_per_day=Decimal("1.00"))
+        await gov.load(FakeSpendStore(spent=Decimal("0.80"), debates=16))
+
+        assert gov.ledger.spent_usd == Decimal("0.80")
+        assert gov.ledger.debates == 16
+        assert gov.remaining_usd == Decimal("0.20")
+
+    async def test_a_budget_already_spent_denies_immediately(self) -> None:
+        """The point of the whole exercise: a restart must not hand back a
+        budget that today has already used."""
+        gov = make_governor(hard_cap_usd_per_day=Decimal("1.00"))
+        await gov.load(FakeSpendStore(spent=Decimal("1.00"), debates=20))
+
+        grant = gov.request(estimated_tokens_in=8000, estimated_tokens_out=2000)
+        assert grant.decision is not GrantDecision.GRANTED
+
+    async def test_loading_does_not_reset_anything(self) -> None:
+        """A load that cleared the ledger would present as a fresh budget -
+        which is the bug, arrived at from the other direction."""
+        gov = make_governor(hard_cap_usd_per_day=Decimal("1.00"))
+        await gov.load(FakeSpendStore(spent=Decimal("0.50"), debates=10))
+        assert gov.ledger.spent_usd == Decimal("0.50")
+
+    async def test_an_unloaded_governor_still_works(self) -> None:
+        """A test, a backtest or the replay harness has no store. It must not
+        be required - only the runner's startup path loads one."""
+        gov = make_governor()
+        assert gov.request(estimated_tokens_in=100, estimated_tokens_out=50)
+
+
+class TestSpendIsPersisted:
+    async def test_a_settled_debate_is_recorded(self) -> None:
+        store = FakeSpendStore()
+        gov = make_governor()
+        await gov.load(store)
+        gov.request(estimated_tokens_in=8000, estimated_tokens_out=2000)
+
+        await gov.settle_and_record(
+            trace_id="t-1", model="qwen2.5:3b",
+            actual_tokens_in=7000, actual_tokens_out=1800,
+        )
+        assert len(store.recorded) == 1
+        assert store.recorded[0]["trace_id"] == "t-1"
+
+    async def test_both_the_estimate_and_the_actual_are_kept(self) -> None:
+        """Drift is the difference between them. Storing only the actual makes
+        a broken estimator invisible after a restart."""
+        store = FakeSpendStore()
+        gov = make_governor()
+        await gov.load(store)
+        gov.request(estimated_tokens_in=8000, estimated_tokens_out=2000)
+        await gov.settle_and_record(
+            trace_id="t-1", model="m", actual_tokens_in=100, actual_tokens_out=50
+        )
+
+        row = store.recorded[0]
+        est, actual = row["usd_est"], row["usd_actual"]
+        assert isinstance(est, Decimal)
+        assert isinstance(actual, Decimal)
+        assert est > actual
+
+    async def test_a_recording_failure_does_not_break_the_tick(self) -> None:
+        """Bookkeeping must never turn a completed debate into an exception on
+        the trading path - but it is logged loudly, because unrecorded spend is
+        spend the cap will not see after a restart."""
+        store = FakeSpendStore()
+        store.fail_record = True
+        gov = make_governor()
+        await gov.load(store)
+        gov.request(estimated_tokens_in=8000, estimated_tokens_out=2000)
+
+        correction = await gov.settle_and_record(
+            trace_id="t-1", model="m", actual_tokens_in=100, actual_tokens_out=50
+        )
+        assert isinstance(correction, Decimal)
+
+    async def test_settle_without_a_store_is_still_settled(self) -> None:
+        gov = make_governor()
+        gov.request(estimated_tokens_in=8000, estimated_tokens_out=2000)
+        before = gov.ledger.spent_usd
+        await gov.settle_and_record(
+            trace_id="t", model="m", actual_tokens_in=10, actual_tokens_out=5
+        )
+        assert gov.ledger.spent_usd < before
