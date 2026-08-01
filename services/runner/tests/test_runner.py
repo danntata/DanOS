@@ -299,6 +299,65 @@ class TestScheduler:
     async def _noop(self) -> TickResult:
         return TickResult(started_at=OPEN)
 
+    async def test_a_bounded_run_does_not_sleep_after_its_final_pass(self) -> None:
+        """A one-pass dry run took FIFTEEN MINUTES to exit, at zero CPU,
+        looking exactly like a hang.
+
+        The bound is checked at the top of the loop and the sleeps are at the
+        bottom, so the scheduler slept a full cadence after its last pass
+        before noticing it was finished. `request_stop` was unaffected - the
+        sleep wakes on it - so production shutdown always worked and nothing
+        pointed at this.
+        """
+        slept: list[float] = []
+
+        async def record(seconds: float) -> None:
+            slept.append(seconds)
+
+        sched = Scheduler(
+            self._noop, cadence_seconds=900, respect_sessions=False, sleeper=record
+        )
+        stats = await sched.run(max_passes=1)
+
+        assert stats.ticks == 1
+        assert slept == [], f"slept {slept} on the way out of a bounded run"
+
+    async def test_a_closed_market_does_not_sleep_out_a_bounded_run_either(self) -> None:
+        """The market-closed branch has its own sleep and its own copy of the
+        same mistake - and it is the branch a weekend dry run actually hits."""
+        slept: list[float] = []
+
+        async def record(seconds: float) -> None:
+            slept.append(seconds)
+
+        sched = Scheduler(
+            self._noop,
+            cadence_seconds=900,
+            respect_sessions=True,
+            sleeper=record,
+            clock=lambda: datetime(2026, 8, 1, 12, 0, tzinfo=UTC),  # Saturday
+        )
+        stats = await sched.run(max_passes=1)
+
+        assert stats.skipped_closed == 1
+        assert slept == []
+
+    async def test_an_unbounded_run_still_sleeps_between_passes(self) -> None:
+        """The fix must not turn the cadence into a hot loop."""
+        slept: list[float] = []
+
+        async def record(seconds: float) -> None:
+            slept.append(seconds)
+
+        sched = Scheduler(
+            self._noop, cadence_seconds=900, respect_sessions=False, sleeper=record
+        )
+        await sched.run(max_passes=3)
+
+        # Two gaps between three passes, and none after the last.
+        assert len(slept) == 2
+        assert all(s > 0 for s in slept)
+
     async def test_it_runs_the_requested_number_of_ticks(self) -> None:
         calls = []
 

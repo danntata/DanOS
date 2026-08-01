@@ -195,6 +195,10 @@ async def main() -> int:
         store=store,
         bus=bus,
         universe=universe,
+        # The same flag reaches BOTH session checks. Turning off only the
+        # scheduler's produces a cycle that is abandoned one layer down, which
+        # looks like the flag not working.
+        respect_sessions=os.environ.get("DANOS_RESPECT_SESSIONS", "1") != "0",
     )
 
     broker = _build_broker(vault)
@@ -255,9 +259,29 @@ async def main() -> int:
         ),
     )
 
+    # A DRY RUN. Without these there is no way to exercise the pipeline except
+    # to wait for the market to open, which means the first time the whole
+    # chain runs is also the first time it matters. One pass against Friday's
+    # closing bars proves data -> forecast -> council -> desk works, on a day
+    # when a mistake costs nothing.
+    respect_sessions = os.environ.get("DANOS_RESPECT_SESSIONS", "1") != "0"
+    raw_passes = os.environ.get("DANOS_MAX_PASSES", "").strip()
+    max_passes = int(raw_passes) if raw_passes else None
+
+    if not respect_sessions:
+        # LOUD, because this is the flag that lets the desk act outside a
+        # session. Harmless in shadow, and not something to leave set.
+        log.warning(
+            "DANOS_RESPECT_SESSIONS=0 - the market-hours check is OFF. Bars may be "
+            "stale and the desk will act on them if the mode permits sending."
+        )
+    if max_passes is not None:
+        log.warning("DANOS_MAX_PASSES=%s - this is a bounded run, not a service", max_passes)
+
     scheduler = Scheduler(
         pipeline.tick,
         cadence_seconds=int(os.environ.get("DANOS_CADENCE_SECONDS", "900")),
+        respect_sessions=respect_sessions,
     )
 
     # The control plane, on its OWN clock and its own task. Not folded into the
@@ -288,7 +312,7 @@ async def main() -> int:
     )
     control_task = asyncio.create_task(control.run(), name="control")
     try:
-        stats = await scheduler.run()
+        stats = await scheduler.run(max_passes=max_passes)
     finally:
         # The control loop outlives the trading loop by a moment on purpose:
         # if the scheduler died on an exception, a kill sitting in the queue

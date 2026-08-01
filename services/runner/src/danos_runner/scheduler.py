@@ -104,8 +104,12 @@ class Scheduler:
         Production passes None; tests and one-shot runs pass a number.
         """
         passes = 0
+
+        def finished() -> bool:
+            return max_passes is not None and passes >= max_passes
+
         while not self._stopping.is_set():
-            if max_passes is not None and passes >= max_passes:
+            if finished():
                 break
             passes += 1
 
@@ -113,6 +117,10 @@ class Scheduler:
             if self._respect_sessions and not is_market_open(now):
                 wait = min(seconds_until_open(now), MAX_SLEEP_SECONDS)
                 self.stats.skipped_closed += 1
+                if finished():
+                    # Do not sleep out the clock on the way to returning. See
+                    # the trailing sleep below for what this cost.
+                    break
                 log.info("market closed (%s); sleeping %ss", current_session(now).value, wait)
                 await self._interruptible_sleep(wait)
                 continue
@@ -133,6 +141,17 @@ class Scheduler:
                     self._cadence,
                 )
                 continue
+
+            # THE BOUND IS CHECKED AT THE TOP OF THE LOOP AND THE SLEEP IS AT
+            # THE BOTTOM, so without this a bounded run sleeps a full cadence
+            # AFTER its last pass before noticing it is done. A one-pass dry
+            # run took fifteen minutes to exit, sitting at zero CPU, looking
+            # exactly like a hang.
+            #
+            # `request_stop` was unaffected - _interruptible_sleep wakes on it -
+            # so production shutdown always worked and nothing pointed at this.
+            if finished():
+                break
 
             await self._interruptible_sleep(self._cadence - elapsed)
 

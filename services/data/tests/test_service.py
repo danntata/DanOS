@@ -38,13 +38,23 @@ def candles(n: int = 5) -> list[Candle]:
 
 
 def build(
-    *, universe: list[SymbolSpec] | None = None, policy: BackpressurePolicy | None = None
+    *,
+    universe: list[SymbolSpec] | None = None,
+    policy: BackpressurePolicy | None = None,
+    respect_sessions: bool = True,
 ) -> tuple[DataService, FakeProvider, FakeStore, FakeBus]:
     provider, store, bus = FakeProvider(), FakeStore(), FakeBus()
     specs = universe or [SymbolSpec(symbol="XAUUSD", timeframe="5m", venue="ICMarketsSC-Demo")]
     for s in specs:
         provider.load(s.symbol, s.timeframe, candles())
-    svc = DataService(provider=provider, store=store, bus=bus, universe=specs, policy=policy)
+    svc = DataService(
+        provider=provider,
+        store=store,
+        bus=bus,
+        universe=specs,
+        policy=policy,
+        respect_sessions=respect_sessions,
+    )
     return svc, provider, store, bus
 
 
@@ -224,3 +234,37 @@ class TestCryptoRefusal:
         assert store.writes == []
         assert result.published == 0
         assert any("does not trade crypto" in e for e in result.errors)
+
+
+# 2026-08-01 is a Saturday: FX is shut.
+SATURDAY = datetime(2026, 8, 1, 12, 0, tzinfo=UTC)
+
+
+class TestTheSessionCheckCanBeTurnedOff:
+    """TWO independent session checks guard the tick: the scheduler's and this
+    one. Defence in depth on a normal day - and on a Saturday it means turning
+    off the scheduler's alone produces a cycle abandoned one layer down, which
+    reads as the flag not working rather than as a second check doing its job.
+    """
+
+    async def test_a_closed_market_is_refused_by_default(self) -> None:
+        svc, *_ = build()
+        result = await svc.run_cycle(now=SATURDAY)
+        assert result.market_closed is True
+        assert not result.snapshots
+
+    async def test_the_override_runs_the_cycle_anyway(self) -> None:
+        """So the whole pipeline can be dry-run on a weekend, when a mistake
+        costs nothing, rather than first exercised at the Sunday open."""
+        svc, *_ = build(respect_sessions=False)
+        result = await svc.run_cycle(now=SATURDAY)
+        assert result.market_closed is False
+        assert result.snapshots
+
+    def test_the_default_is_ON_so_forgetting_it_is_safe(self) -> None:
+        """The dangerous direction is the one that has to be said out loud."""
+        import inspect
+
+        assert inspect.signature(DataService.__init__).parameters[
+            "respect_sessions"
+        ].default is True

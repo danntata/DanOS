@@ -95,6 +95,7 @@ class DataService:
         bus: SnapshotBus,
         universe: Sequence[SymbolSpec],
         policy: BackpressurePolicy | None = None,
+        respect_sessions: bool = True,
     ) -> None:
         self._provider = provider
         self._store = store
@@ -102,12 +103,18 @@ class DataService:
         self._universe = list(universe)
         self._policy = policy or BackpressurePolicy()
         self._consecutive_failures: dict[str, int] = {}
+        # ITS OWN CHECK, not the scheduler's. The scheduler skips the tick when
+        # the market is closed and this refuses again one layer down - which is
+        # defence in depth on a normal day, and on a Saturday means turning off
+        # the scheduler's check alone gets you a cycle that is abandoned here
+        # instead. Both have to be off to dry-run the pipeline.
+        self._respect_sessions = respect_sessions
 
     async def run_cycle(self, now: datetime | None = None) -> CycleResult:
         ts = now or datetime.now(UTC)
         result = CycleResult()
 
-        if not is_market_open(ts):
+        if self._respect_sessions and not is_market_open(ts):
             result.market_closed = True
             log.info(
                 "market closed (%s); next open in %ss",
