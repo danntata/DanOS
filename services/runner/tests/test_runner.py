@@ -201,7 +201,11 @@ class TestTheTickRunsEndToEnd:
         assert result.snapshots == 1
         assert result.forecasts == 1
         assert result.consensus == 1
-        assert result.traded + result.refused == 1
+        # `traded + refused == 1` was the original assertion and it was too
+        # weak: it held even when EVERY order was refused. A smoke run then
+        # showed 0 trades against a bug this suite had called green.
+        assert result.traded == 1, f"nothing reached the broker: {result.notes}"
+        assert broker.stats.orders_placed == 1
 
     async def test_every_stage_leaves_an_audit_trail(self, tmp_path: Path) -> None:
         pipeline, bus, _, _ = await build(tmp_path)
@@ -260,6 +264,20 @@ class TestABrokenStageIsNotAQuietMarket:
         assert not result.completed
         assert "market closed" in " ".join(result.notes)
         assert broker.stats.orders_placed == 0
+
+
+class TestNominalTimeIsNotWallClock:
+    async def test_a_historical_tick_still_trades(self, tmp_path: Path) -> None:
+        """`ts` is the tick's NOMINAL time and may be historical - a replay, a
+        backtest, a test. Measuring forecast AGE against it made every order
+        look weeks stale and get refused, while in production the two agree
+        closely enough that the mistake never surfaced."""
+        pipeline, _, broker, _ = await build(tmp_path)
+        result = await pipeline.tick(OPEN)  # OPEN is in the past
+
+        assert result.traded >= 1, (
+            f"a historical tick must still trade; refused with {result.notes}"
+        )
 
 
 class TestOrderingIsPreserved:

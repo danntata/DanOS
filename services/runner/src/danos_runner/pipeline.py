@@ -146,6 +146,12 @@ class Pipeline:
             return result
 
         # ── 2. forecast ──────────────────────────────────────────────────────
+        # WALL CLOCK, not `ts`. `ts` is the tick's NOMINAL time and may be
+        # historical (a replay, a test, a backtest). Measuring forecast age
+        # against a nominal timestamp makes every order in a replay look weeks
+        # stale and get refused, while in production the two agree closely
+        # enough that the mistake never shows up. Age is a real-time question.
+        forecast_started = datetime.now(UTC)
         forecasts: list[KronosForecast] = []
         for snap in data_cycle.snapshots:
             try:
@@ -192,7 +198,7 @@ class Pipeline:
             # Every score came from a forecast we just made, so the lookup
             # cannot miss. Indexing rather than .get() keeps it that way: a
             # silent `continue` here would drop a decision without a trace.
-            await self._submit(score, by_symbol[score.symbol], ts, result)
+            await self._submit(score, by_symbol[score.symbol], forecast_started, result)
 
         return result
 
@@ -200,7 +206,7 @@ class Pipeline:
         self,
         score: ConsensusScore,
         forecast: KronosForecast,
-        ts: datetime,
+        forecast_started: datetime,
         result: TickResult,
     ) -> None:
         # A vetoed consensus never reaches the desk. The divergence rule already
@@ -226,7 +232,7 @@ class Pipeline:
             entry_price=Decimal(forecast.p50),
             dispersion=forecast.dispersion,
             asset_class=asset_class,
-            forecast_age_seconds=(datetime.now(UTC) - ts).total_seconds(),
+            forecast_age_seconds=(datetime.now(UTC) - forecast_started).total_seconds(),
         )
         if outcome.traded:
             result.traded += 1
