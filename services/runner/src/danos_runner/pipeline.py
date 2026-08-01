@@ -107,6 +107,7 @@ class Pipeline:
         data: DataService,
         forecaster: ForecastClient,
         desk: DeskService,
+        broker: object,
         governor: TokenGovernor,
         council: Council | None,
         config: PipelineConfig,
@@ -114,6 +115,10 @@ class Pipeline:
         self._data = data
         self._forecaster = forecaster
         self._desk = desk
+        # The object that knows how long the venue has been silent. Passed in
+        # rather than read off the desk: DeskService keeps its broker private,
+        # and the runner builds the broker first anyway.
+        self._broker = broker
         self._governor = governor
         self._council = council
         self._config = config
@@ -233,8 +238,33 @@ class Pipeline:
             dispersion=forecast.dispersion,
             asset_class=asset_class,
             forecast_age_seconds=(datetime.now(UTC) - forecast_started).total_seconds(),
+            # Passed EXPLICITLY, not left to the default. The default is 0.0,
+            # which reads as "the venue answered just now" - so a bridge that
+            # had been silent for an hour still looked fresh, and
+            # BRIDGE_STALENESS could never fire.
+            bridge_staleness_seconds=_bridge_staleness(self._broker),
         )
         if outcome.traded:
             result.traded += 1
         else:
             result.refused += 1
+
+
+def _bridge_staleness(source: object) -> float:
+    """How long the venue has been silent, or 0.0 if it cannot say.
+
+    ABSENT MUST READ AS FRESH. ReplayBroker has no staleness concept, and
+    treating "cannot say" as "very stale" would demote the desk on every
+    replay tick - turning a safety mechanism into a reason to distrust it.
+
+    `inf` is likewise reported as 0.0. A bridge that has never answered is
+    refused by connect(), which is a hard failure with a message; leaking inf
+    into the demotion arithmetic would express the same fact as a number the
+    thresholds cannot compare against sensibly.
+    """
+    value = getattr(source, "seconds_since_last_success", 0.0)
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return 0.0 if seconds == float("inf") else seconds

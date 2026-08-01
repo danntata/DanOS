@@ -177,6 +177,7 @@ async def main() -> int:
         data=data,
         forecaster=HttpForecastClient(forecast_url),
         desk=desk,
+        broker=broker,
         governor=TokenGovernor(
             pricing=ModelPricing(
                 input_per_mtok=Decimal(os.environ.get("DANOS_LLM_IN_PER_MTOK", "3")),

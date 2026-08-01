@@ -175,6 +175,7 @@ async def build(
         data=data,
         forecaster=fc,
         desk=desk,
+        broker=broker,
         governor=TokenGovernor(
             pricing=ModelPricing(input_per_mtok=Decimal(3), output_per_mtok=Decimal(15)),
             hard_cap_usd_per_day=Decimal("1.00"),
@@ -407,3 +408,49 @@ class TestScheduler:
     # ── helpers ─────────────────────────────────────────────────────────────
     async def _instant(self, seconds: float) -> None:
         return
+
+
+class TestBridgeStalenessReachesTheDesk:
+    async def test_a_silent_bridge_is_reported_not_retried(self, tmp_path: Path) -> None:
+        """BRIDGE_STALENESS exists as a demotion trigger, the desk accepts
+        bridge_staleness_seconds, the threshold is 120s - and every call site
+        passed 0.0. A bridge that vanished produced no demotion at all."""
+        pipeline, _, _, _ = await build(tmp_path)
+
+        seen: list[float] = []
+        original = pipeline._desk.handle  # noqa: SLF001
+
+        async def spy(consensus, **kwargs):  # type: ignore[no-untyped-def]
+            seen.append(kwargs["bridge_staleness_seconds"])
+            return await original(consensus, **kwargs)
+
+        pipeline._desk.handle = spy  # type: ignore[method-assign]  # noqa: SLF001
+
+        class SilentBroker:
+            seconds_since_last_success = 999.0
+
+        pipeline._broker = SilentBroker()  # noqa: SLF001
+        await pipeline.tick(OPEN)
+
+        assert seen, "the desk was never called"
+        assert seen[0] == 999.0, "the desk must hear how long the bridge has been silent"
+
+    async def test_a_broker_without_staleness_reports_zero(self, tmp_path: Path) -> None:
+        """ReplayBroker has no staleness concept. Absent must read as FRESH,
+        not as infinitely stale, or replay would demote on every tick."""
+        pipeline, _, _, _ = await build(tmp_path)
+        result = await pipeline.tick(OPEN)
+        assert result.traded == 1
+
+    async def test_infinity_is_reported_as_fresh_not_infinite(self, tmp_path: Path) -> None:
+        """A bridge that has never answered reports inf. Passing that to the
+        desk would be a float the demotion arithmetic cannot compare sensibly,
+        so the pipeline translates it - the CONNECT step is what refuses a
+        bridge that never answered, not the staleness number."""
+        from danos_runner.pipeline import _bridge_staleness
+
+        class NeverAnswered:
+            seconds_since_last_success = float("inf")
+
+        assert _bridge_staleness(NeverAnswered()) == 0.0
+        assert _bridge_staleness(object()) == 0.0
