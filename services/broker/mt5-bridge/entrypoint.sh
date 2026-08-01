@@ -239,12 +239,28 @@ serve() {
 }
 
 healthcheck() {
-  # Healthy means the RPyC port answers. It does NOT mean the terminal is logged
-  # in or AutoTrading is on - Mt5Bridge.connect() checks both, loudly, and that
-  # distinction is deliberate: a container that reports healthy while refusing
-  # every order is worse than one that reports unhealthy.
-  pgrep -f rpyc_server.py >/dev/null 2>&1 || exit 1
-  (echo > /dev/tcp/127.0.0.1/18812) >/dev/null 2>&1 || exit 1
+  # HEALTHY MEANS THE TERMINAL COULD ACTUALLY TRADE, not that a port answers.
+  #
+  # This used to pgrep rpyc_server.py and probe 18812 - both stale after the
+  # REST rewrite, so a plain `docker run` reported permanently unhealthy while
+  # the bridge worked perfectly. Compose overrides the healthcheck, which is
+  # why it went unnoticed.
+  #
+  # It also used to accept "the port answers" as healthy. A terminal that is
+  # logged out answers its port and rejects every order, which is the exact
+  # green-while-broken state this project keeps having to dig out of. So
+  # /health is asked for logged_in AND autotrading.
+  [[ -n "${DANOS_MT5_TOKEN:-}" ]] || exit 1
+  pgrep -f bridge_server.py >/dev/null 2>&1 || exit 1
+  wine "${WIN_PY}" -c "
+import json, os, sys, urllib.request
+port = os.environ.get('DANOS_BRIDGE_PORT', '8084')
+req = urllib.request.Request(
+    'http://127.0.0.1:' + port + '/health',
+    headers={'Authorization': 'Bearer ' + os.environ['DANOS_MT5_TOKEN']})
+d = json.load(urllib.request.urlopen(req, timeout=10))
+sys.exit(0 if d['logged_in'] and d['autotrading'] else 1)
+" >/dev/null 2>&1 || exit 1
   exit 0
 }
 
