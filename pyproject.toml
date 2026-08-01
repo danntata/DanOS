@@ -5,6 +5,7 @@ description = "DanOS - a lightweight trading OS"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "danos-contracts",
+    "danos-webauth",
     "danos-config",
     "danos-data",
     "danos-forecast",
@@ -21,6 +22,7 @@ dependencies = [
 [tool.uv.workspace]
 members = [
     "packages/contracts",
+    "packages/webauth",
     "services/config",
     "services/data",
     "services/forecast",
@@ -34,6 +36,7 @@ members = [
 
 [tool.uv.sources]
 danos-contracts = { workspace = true }
+danos-webauth = { workspace = true }
 danos-config = { workspace = true }
 danos-data = { workspace = true }
 danos-forecast = { workspace = true }
@@ -91,6 +94,15 @@ filterwarnings = ["error"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
+# Each service owns a tests/conftest.py, and without this mypy sees several
+# modules all named `conftest` and refuses to check ANYTHING - one collision
+# silently disabled type checking for the whole tree.
+explicit_package_bases = true
+# Every src root, THEN "." last. Without the src roots, a file resolves as
+# `packages.contracts.src.danos_contracts.enums` and collides with the
+# installed package; without ".", the several tests/conftest.py files all
+# resolve as bare `conftest` and mypy refuses to check ANYTHING at all.
+mypy_path = "packages/contracts/src:packages/webauth/src:strategies/slk/src:services/config/src:services/data/src:services/forecast/src:services/broker/src:services/desk/src:services/decision/src:services/dashboard/src:services/runner/src:services/decision/tests:services/broker/tests:."
 warn_unreachable = true
 # rpyc_server.py imports rpyc and MetaTrader5 at MODULE scope, and neither
 # resolves on the host doing the checking. bridge_server.py deliberately does

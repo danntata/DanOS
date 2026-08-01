@@ -22,6 +22,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+from danos_webauth import build_auth
+from danos_webauth.middleware import install_auth
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 
@@ -112,6 +114,10 @@ def create_app(source: DashboardSource | None = None) -> FastAPI:
         if src is None:
             raise HTTPException(status_code=503, detail="dashboard source not ready")
         return src
+
+    # Read-only does not mean public: this pane shows positions, equity and
+    # every decision the desk has made.
+    install_auth(app, build_auth(), surface="Mission Control")
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:

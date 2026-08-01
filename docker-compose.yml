@@ -93,6 +93,9 @@ services:
       dockerfile: services/config/Dockerfile
     environment:
       DANOS_MASTER_KEY_FILE: /run/secrets/master.key
+      DANOS_UI_PASSWORD_HASH: ${DANOS_UI_PASSWORD_HASH:?run ./scripts/set-ui-password.sh - the surfaces refuse to serve without one}
+      DANOS_UI_SESSION_SECRET: ${DANOS_UI_SESSION_SECRET:?run ./scripts/set-ui-password.sh}
+      DANOS_UI_SECURE_COOKIE: ${DANOS_UI_SECURE_COOKIE:-}
       DANOS_DB_URL: postgresql://${DANOS_DB_USER:-danos}:${DANOS_DB_PASSWORD}@timescale:5432/${DANOS_DB_NAME:-danos}
     volumes:
       # Master key mounted READ-ONLY from the host, outside the image.
@@ -200,6 +203,9 @@ services:
       # A READ-ONLY role (db/migrations/004). The route table has no mutating
       # verb and a test enforces that; this grant is the second lock.
       DANOS_DASHBOARD_DSN: postgresql://danos_dashboard:${DANOS_DASHBOARD_PASSWORD}@timescale:5432/${DANOS_DB_NAME:-danos}
+      DANOS_UI_PASSWORD_HASH: ${DANOS_UI_PASSWORD_HASH:?run ./scripts/set-ui-password.sh - the surfaces refuse to serve without one}
+      DANOS_UI_SESSION_SECRET: ${DANOS_UI_SESSION_SECRET:?run ./scripts/set-ui-password.sh}
+      DANOS_UI_SECURE_COOKIE: ${DANOS_UI_SECURE_COOKIE:-}
     ports:
       - "${DANOS_BIND:-127.0.0.1}:${DANOS_DASHBOARD_PORT:-8090}:8090"
     depends_on:

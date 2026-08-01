@@ -15,7 +15,6 @@ from typing import Any
 
 import httpx
 import pytest
-from conftest import make_forecast, make_governor
 from danos_contracts import ConsensusOutcome, Side
 from danos_contracts.events import DebateRequest
 from danos_decision import (
@@ -26,6 +25,7 @@ from danos_decision import (
     run_cycle,
 )
 from danos_decision.llm import LlmConfig, LlmCouncil, load_llm_config
+from decision_builders import make_forecast, make_governor
 
 REQUEST = DebateRequest(
     symbol="XAUUSD",

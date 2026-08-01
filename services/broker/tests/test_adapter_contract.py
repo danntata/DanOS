@@ -22,7 +22,7 @@ from danos_data.providers import Candle
 sys.path.insert(0, str(Path(__file__).parents[1] / "mt5-bridge"))
 
 from bridge_server import create_bridge_app  # noqa: E402
-from fakes import FakeMt5  # noqa: E402
+from broker_fakes import FakeMt5  # noqa: E402
 
 TOKEN = "contract-token-not-real"  # danos:allow-secret
 T0 = datetime(2026, 8, 1, 12, 0, tzinfo=UTC)

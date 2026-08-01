@@ -18,7 +18,7 @@ from danos_contracts.events import OrderIntent, OrderValidated
 sys.path.insert(0, str(Path(__file__).parents[1] / "mt5-bridge"))
 
 from bridge_server import create_bridge_app  # noqa: E402
-from fakes import FakeMt5  # noqa: E402
+from broker_fakes import FakeMt5  # noqa: E402
 
 TOKEN = "server-side-token-not-real"  # danos:allow-secret
 
@@ -294,7 +294,7 @@ class SlowFakeMt5(FakeMt5):
         self.sent.append(request)
         _time.sleep(self._delay)
         self._ticket += 1
-        from fakes import FakeObj
+        from broker_fakes import FakeObj
 
         return FakeObj(
             retcode=self.next_retcode,

@@ -9,8 +9,6 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from conftest import make_forecast as forecast
-from conftest import make_governor as governor
 from danos_contracts import ConsensusOutcome, Side
 from danos_contracts.events import KronosForecast
 from danos_decision import (
@@ -22,6 +20,8 @@ from danos_decision import (
     run_cycle,
     summarize,
 )
+from decision_builders import make_forecast as forecast
+from decision_builders import make_governor as governor
 
 POLICY = RankingPolicy(min_edge_score=0.10, max_debates_per_cycle=5)
 MAX_DISPERSION = 0.10

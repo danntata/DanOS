@@ -5,6 +5,7 @@ description = "DanOS Mission Control: the read-only pane over the audit log"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "danos-contracts",
+    "danos-webauth",
     "danos-data",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",

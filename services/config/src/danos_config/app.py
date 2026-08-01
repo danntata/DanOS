@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
+from danos_webauth import build_auth
+from danos_webauth.middleware import install_auth
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -146,6 +148,13 @@ def create_app(store_dir: Path = STORE_DIR) -> FastAPI:
         redaction.SECRETS.clear()
 
     app = FastAPI(title="DanOS config", version="0.1.0", lifespan=lifespan)
+
+    # AUTH FIRST, before any route is registered. The gate denies every path
+    # and subtracts a short allowlist, so a route added below is protected
+    # without anyone remembering to protect it. With no password configured
+    # build_auth RAISES - this surface writes broker credentials and must never
+    # be served openly.
+    install_auth(app, build_auth(), surface="Vault")
 
     @app.get("/", response_class=HTMLResponse)
     async def vault_page() -> HTMLResponse:

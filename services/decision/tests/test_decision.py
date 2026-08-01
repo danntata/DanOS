@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from conftest import CHEAP, FRONTIER, make_governor
 from danos_contracts import ConsensusOutcome, Side
 from danos_contracts.events import DebateVerdict, KronosForecast
 from danos_decision import (
@@ -19,6 +18,7 @@ from danos_decision import (
     kronos_only,
     rank,
 )
+from decision_builders import CHEAP, FRONTIER, make_governor
 
 
 def forecast(

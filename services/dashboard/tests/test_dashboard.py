@@ -31,6 +31,8 @@ from danos_dashboard import (
     snapshot_to_json,
 )
 
+from conftest import TEST_PASSWORD
+
 NOW = datetime(2026, 8, 1, 12, 0, tzinfo=UTC)
 
 
@@ -95,9 +97,10 @@ def client(source: DashboardSource | None = None) -> httpx.AsyncClient:
 
 
 async def get(source: DashboardSource | None, path: str) -> httpx.Response:
-    """One GET against a freshly built app. Each call gets its own lifespan, so
-    no test can be affected by another's source resolution."""
+    """One AUTHENTICATED GET. Each call builds its own app, so no test can be
+    affected by another's source resolution or session."""
     async with client(source) as c:
+        await c.post("/login", data={"password": TEST_PASSWORD})
         return await c.get(path)
 
 
@@ -106,17 +109,25 @@ class TestTheDashboardCannotSteer:
         """A pane that can also act is a second control plane with none of the
         desk's safety ordering behind it - no mandate check, no reconciliation
         gate, no mode WAL."""
+        # /login and /logout are the ONLY permitted mutating routes. They
+        # change a session, never a position - and they are named explicitly
+        # rather than the assertion being relaxed, so a future POST /flatten
+        # still fails this test.
+        auth_routes = {"/login", "/logout"}
+
         app = create_app(FakeSource())
         offending = [
             (route.path, sorted(route.methods))  # type: ignore[attr-defined]
             for route in app.routes
             if getattr(route, "methods", None)
             and {"POST", "PUT", "PATCH", "DELETE"} & route.methods  # type: ignore[attr-defined]
+            and route.path not in auth_routes  # type: ignore[attr-defined]
         ]
-        assert offending == [], f"Mission Control must be read-only, found {offending}"
+        assert offending == [], f"Mission Control must not steer, found {offending}"
 
     async def test_posting_to_the_index_is_refused(self) -> None:
         async with client() as c:
+            await c.post("/login", data={"password": TEST_PASSWORD})
             assert (await c.post("/")).status_code == 405
 
 
