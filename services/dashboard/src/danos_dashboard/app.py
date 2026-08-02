@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -53,6 +53,28 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+def _reading_with(
+    reading: Any, ts: datetime, extra: Callable[[Any], dict[str, Any]]
+) -> dict[str, Any]:
+    """A Reading, serialised WITH its status and any derived fields.
+
+    Same rule as every other reading on this page: a value never crosses
+    without its age. `extra` adds properties the dataclass computes, so the
+    browser does not recompute them and drift.
+    """
+    age = reading.age(ts)
+    return {
+        "status": reading.status(ts),
+        "observed_at": reading.observed_at.isoformat() if reading.observed_at else None,
+        "age_seconds": age.total_seconds() if age else None,
+        "value": (
+            {**_jsonable(asdict(reading.value)), **extra(reading.value)}
+            if reading.value is not None
+            else None
+        ),
+    }
+
+
 def snapshot_to_json(snapshot: Snapshot, now: datetime | None = None) -> dict[str, Any]:
     """Serialise a Snapshot WITH its statuses.
 
@@ -81,6 +103,23 @@ def snapshot_to_json(snapshot: Snapshot, now: datetime | None = None) -> dict[st
         "freshness": [_jsonable(asdict(f)) for f in snapshot.freshness],
         "rejections": _jsonable(snapshot.rejections),
         "event_counts": snapshot.event_counts,
+        # DESIGN.md §4. Derived properties are computed HERE, not in the
+        # browser, so the page and the API cannot disagree about whether a
+        # candidate diverged or how much of the drawdown cap is used.
+        "equity_today": _reading_with(
+            snapshot.equity_today,
+            ts,
+            lambda v: {"drawdown_used_pct": v.drawdown_used_pct},
+        ),
+        "candidates": [
+            {
+                **_jsonable(asdict(c)),
+                "diverged": c.diverged,
+                "undecided": c.undecided,
+            }
+            for c in snapshot.candidates
+        ],
+        "gate": _reading_with(snapshot.gate, ts, lambda _v: {}),
     }
 
 

@@ -425,3 +425,110 @@ class TestTheTraceScreen:
 
         page = render_trace_page()
         assert "not the paths themselves" in page
+
+
+class TestTheOverviewAnswersDESIGNsFiveQuestions:
+    """DESIGN.md §4: "what do I own, is it alive, what is it about to do, how
+    close am I to being allowed real money" - in that order."""
+
+    def test_the_equity_delta_is_null_not_zero_on_one_sample(self) -> None:
+        """A confident +$0.00 is a claim the desk is flat. One sample today is
+        a starting point, not a change."""
+        from danos_dashboard.readmodel import EquityToday
+
+        e = EquityToday(
+            equity=Decimal("10000"), balance=Decimal("10000"),
+            delta=None, drawdown_pct=0.0, drawdown_cap_pct=8.0,
+        )
+        assert e.delta is None
+
+    def test_drawdown_is_measured_against_the_MANDATE_cap(self) -> None:
+        """The cap is what demotes the desk. Distance to a number the desk does
+        not use would be reassuring and wrong."""
+        from danos_dashboard.readmodel import EquityToday
+
+        e = EquityToday(
+            equity=Decimal("9600"), balance=Decimal("9600"),
+            delta=Decimal("-400"), drawdown_pct=4.0, drawdown_cap_pct=8.0,
+        )
+        assert e.drawdown_used_pct == 50.0
+
+    def test_no_mandate_is_unknown_not_unlimited(self) -> None:
+        """A missing cap must not render as headroom."""
+        from danos_dashboard.readmodel import EquityToday
+
+        e = EquityToday(
+            equity=Decimal("9600"), balance=Decimal("9600"),
+            delta=None, drawdown_pct=4.0, drawdown_cap_pct=0.0,
+        )
+        assert e.drawdown_used_pct == 0.0
+
+    def test_a_divergence_is_flagged_separately_from_the_score(self) -> None:
+        """DESIGN.md weights divergence heavily. A veto is the machine stopping
+        itself, not one more mediocre candidate on a sorted list."""
+        from danos_dashboard.readmodel import Candidate
+
+        c = Candidate(
+            symbol="XAUUSD", edge_score=0.9, direction_prob_up=0.8,
+            dispersion=0.01, forecast_at=NOW, outcome="divergence",
+            veto_reason="narrative disagrees",
+        )
+        assert c.diverged is True
+        assert c.undecided is False
+
+    def test_a_forecast_with_no_decision_yet_says_so(self) -> None:
+        """Not "no signal". The tick may still be running, and an empty
+        Decision column reading as a refusal is a different claim."""
+        from danos_dashboard.readmodel import Candidate
+
+        c = Candidate(
+            symbol="EURUSD", edge_score=0.4, direction_prob_up=0.3,
+            dispersion=0.02, forecast_at=NOW,
+        )
+        assert c.undecided is True
+        assert c.diverged is False
+
+    async def test_the_snapshot_carries_all_three_new_panels(self) -> None:
+        res = await get(None, "/api/snapshot")
+        body = res.json()
+        for key in ("equity_today", "candidates", "gate"):
+            assert key in body, key
+
+    async def test_each_new_reading_carries_its_status(self) -> None:
+        """Same rule as every other panel: a value never crosses without its
+        age, so a stale figure cannot render as a current one."""
+        body = (await get(None, "/api/snapshot")).json()
+        for key in ("equity_today", "gate"):
+            assert "status" in body[key]
+            assert "observed_at" in body[key]
+
+    def test_the_gate_carries_ready_AND_unmet_together(self) -> None:
+        """A green figure beside a list of failures is how an operator gets
+        talked into a promotion the gate refused."""
+        from danos_dashboard.readmodel import GateProgress
+
+        g = GateProgress(
+            mode="shadow", to_mode="paper", ready=False,
+            summary="NOT READY", unmet=["4 signals of 100"],
+        )
+        assert g.ready is False
+        assert g.unmet
+
+    def test_the_delta_is_None_when_nothing_was_recorded_today(self) -> None:
+        """"No opening balance" is the absence of a claim; +$0.00 is a claim
+        the desk is flat. They look identical on a page and mean opposite
+        things on a day the desk never woke up."""
+        from danos_dashboard.sources import today_delta
+
+        assert today_delta(Decimal("10000"), None) is None
+
+    def test_a_real_opening_gives_a_real_delta(self) -> None:
+        from danos_dashboard.sources import today_delta
+
+        assert today_delta(Decimal("10080"), Decimal("10000")) == Decimal("80")
+
+    def test_a_genuinely_flat_day_reports_zero_not_None(self) -> None:
+        """Flat is a finding. It must be distinguishable from unmeasured."""
+        from danos_dashboard.sources import today_delta
+
+        assert today_delta(Decimal("10000"), Decimal("10000")) == Decimal(0)

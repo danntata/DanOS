@@ -19,11 +19,14 @@ from typing import Any
 
 from danos_dashboard.readmodel import (
     BudgetState,
+    Candidate,
     DecisionRow,
     DeskDetail,
     DeskState,
     EquityPoint,
+    EquityToday,
     FillRow,
+    GateProgress,
     Reading,
     Snapshot,
     SymbolFreshness,
@@ -59,6 +62,9 @@ class TimescaleSource:
                 freshness=await self._freshness(conn),
                 rejections=await self._rejections(conn),
                 event_counts=await self._event_counts(conn),
+                equity_today=await self._equity_today(conn),
+                candidates=await self._candidates(conn),
+                gate=await self._gate(conn),
             )
 
     async def _latest(self, conn: Any, event: str) -> tuple[dict[str, Any], datetime] | None:
@@ -221,6 +227,111 @@ class TimescaleSource:
         )
         return {str(r["event"]): int(r["n"]) for r in rows}
 
+    async def _equity_today(self, conn: Any) -> Reading[EquityToday]:
+        """The headline figure and what it has done since midnight UTC.
+
+        The drawdown CAP comes from the mandate, not from a constant here: the
+        cap is what demotes the desk, and a dashboard showing distance to a
+        number the desk does not use would be reassuring and wrong.
+        """
+        row = await conn.fetchrow(
+            "SELECT ts, equity, balance, drawdown_pct FROM equity ORDER BY ts DESC LIMIT 1"
+        )
+        if row is None:
+            return Reading.missing()
+
+        opening = await conn.fetchval(
+            "SELECT balance FROM equity WHERE ts >= date_trunc('day', now() AT TIME ZONE 'UTC') "
+            "ORDER BY ts LIMIT 1"
+        )
+        cap = await conn.fetchval(
+            "SELECT (payload->>'drawdown_ceiling_pct')::float FROM mandates "
+            "ORDER BY version DESC LIMIT 1"
+        )
+        balance = _decimal(row["balance"]) or Decimal(0)
+        return Reading(
+            value=EquityToday(
+                equity=_decimal(row["equity"]) or Decimal(0),
+                balance=balance,
+                delta=today_delta(balance, _decimal(opening)),
+                drawdown_pct=float(row["drawdown_pct"] or 0.0),
+                # 0.0 means "no mandate recorded", which the page renders as
+                # unknown rather than as an unlimited allowance.
+                drawdown_cap_pct=float(cap or 0.0),
+            ),
+            observed_at=row["ts"],
+        )
+
+    async def _candidates(self, conn: Any) -> list[Candidate]:
+        """The latest forecast per symbol, with the decision made against it.
+
+        A LEFT JOIN on trace_id, not on symbol-and-time: the trace is the thing
+        that actually ties a decision to the forecast it was made from, and
+        joining on a time window would pair a decision with the wrong cycle
+        whenever a tick overran.
+
+        Ordered by edge DESC so the page does not re-sort - the ranking IS the
+        panel, and two sorts is two chances to disagree.
+        """
+        rows = await conn.fetch(
+            """
+            WITH latest AS (
+                SELECT DISTINCT ON (payload->>'symbol')
+                       payload->>'symbol' AS symbol, ts, trace_id, payload
+                FROM events WHERE event = 'forecast.kronos.v1'
+                ORDER BY payload->>'symbol', ts DESC
+            )
+            SELECT l.symbol, l.ts, l.payload AS forecast, c.payload AS consensus
+            FROM latest l
+            LEFT JOIN events c
+              ON c.trace_id = l.trace_id AND c.event = 'consensus.score.v1'
+            ORDER BY (l.payload->>'edge_score')::float DESC NULLS LAST
+            """
+        )
+        out: list[Candidate] = []
+        for row in rows:
+            f = _payload(row["forecast"])
+            c = _payload(row["consensus"]) if row["consensus"] is not None else {}
+            out.append(
+                Candidate(
+                    symbol=str(row["symbol"]),
+                    edge_score=float(f.get("edge_score", 0.0) or 0.0),
+                    direction_prob_up=float(f.get("direction_prob_up", 0.0) or 0.0),
+                    dispersion=float(f.get("dispersion", 0.0) or 0.0),
+                    forecast_at=row["ts"],
+                    outcome=c.get("outcome"),
+                    action=c.get("action"),
+                    veto_reason=c.get("veto_reason"),
+                )
+            )
+        return out
+
+    async def _gate(self, conn: Any) -> Reading[GateProgress]:
+        """The desk's OWN assessment, rendered - never recomputed here.
+
+        A second copy of the gate logic in the web tier would let this page
+        show 'ready' on evidence the desk itself refused.
+        """
+        row = await conn.fetchrow(
+            "SELECT ts, mode, to_mode, ready, summary, unmet, acks, killed, kill_reason "
+            "FROM desk_assessment ORDER BY ts DESC LIMIT 1"
+        )
+        if row is None:
+            return Reading.missing()
+        return Reading(
+            value=GateProgress(
+                mode=str(row["mode"]),
+                to_mode=row["to_mode"],
+                ready=bool(row["ready"]),
+                summary=str(row["summary"]),
+                unmet=list(_payload(row["unmet"]) or []),
+                acknowledgements=list(_payload(row["acks"]) or []),
+                killed=bool(row["killed"]),
+                kill_reason=row["kill_reason"],
+            ),
+            observed_at=row["ts"],
+        )
+
     async def trace(self, trace_id: str) -> list[dict[str, Any]]:
         """The forensic view: every event sharing one trace id, in order.
 
@@ -314,6 +425,31 @@ class TimescaleSource:
         )
 
 
+def today_delta(balance: Decimal, opening: Decimal | None) -> Decimal | None:
+    """Change since the first balance recorded today, or None.
+
+    NONE, NOT ZERO, when nothing was recorded today. A confident +$0.00 is a
+    claim the desk is flat; "no opening balance" is the absence of a claim.
+    Those look identical on a page and mean opposite things on a day the desk
+    never woke up.
+
+    A module function rather than an inline expression so the rule is testable
+    without a database - the query around it is not, and a mutation collapsing
+    None to zero survived a full suite because of that.
+    """
+    return None if opening is None else balance - opening
+
+
+def _payload(value: Any) -> Any:
+    """asyncpg hands jsonb back as a string on some driver paths and as a
+    parsed object on others. Both shapes reach here."""
+    if isinstance(value, str):
+        import json
+
+        return json.loads(value)
+    return value
+
+
 def _decimal(value: Any) -> Decimal | None:
     if value is None:
         return None
@@ -338,6 +474,111 @@ class FakeSource:
 
     async def snapshot(self) -> Snapshot:
         return self.snapshot_value
+
+    async def _equity_today(self, conn: Any) -> Reading[EquityToday]:
+        """The headline figure and what it has done since midnight UTC.
+
+        The drawdown CAP comes from the mandate, not from a constant here: the
+        cap is what demotes the desk, and a dashboard showing distance to a
+        number the desk does not use would be reassuring and wrong.
+        """
+        row = await conn.fetchrow(
+            "SELECT ts, equity, balance, drawdown_pct FROM equity ORDER BY ts DESC LIMIT 1"
+        )
+        if row is None:
+            return Reading.missing()
+
+        opening = await conn.fetchval(
+            "SELECT balance FROM equity WHERE ts >= date_trunc('day', now() AT TIME ZONE 'UTC') "
+            "ORDER BY ts LIMIT 1"
+        )
+        cap = await conn.fetchval(
+            "SELECT (payload->>'drawdown_ceiling_pct')::float FROM mandates "
+            "ORDER BY version DESC LIMIT 1"
+        )
+        balance = _decimal(row["balance"]) or Decimal(0)
+        return Reading(
+            value=EquityToday(
+                equity=_decimal(row["equity"]) or Decimal(0),
+                balance=balance,
+                delta=today_delta(balance, _decimal(opening)),
+                drawdown_pct=float(row["drawdown_pct"] or 0.0),
+                # 0.0 means "no mandate recorded", which the page renders as
+                # unknown rather than as an unlimited allowance.
+                drawdown_cap_pct=float(cap or 0.0),
+            ),
+            observed_at=row["ts"],
+        )
+
+    async def _candidates(self, conn: Any) -> list[Candidate]:
+        """The latest forecast per symbol, with the decision made against it.
+
+        A LEFT JOIN on trace_id, not on symbol-and-time: the trace is the thing
+        that actually ties a decision to the forecast it was made from, and
+        joining on a time window would pair a decision with the wrong cycle
+        whenever a tick overran.
+
+        Ordered by edge DESC so the page does not re-sort - the ranking IS the
+        panel, and two sorts is two chances to disagree.
+        """
+        rows = await conn.fetch(
+            """
+            WITH latest AS (
+                SELECT DISTINCT ON (payload->>'symbol')
+                       payload->>'symbol' AS symbol, ts, trace_id, payload
+                FROM events WHERE event = 'forecast.kronos.v1'
+                ORDER BY payload->>'symbol', ts DESC
+            )
+            SELECT l.symbol, l.ts, l.payload AS forecast, c.payload AS consensus
+            FROM latest l
+            LEFT JOIN events c
+              ON c.trace_id = l.trace_id AND c.event = 'consensus.score.v1'
+            ORDER BY (l.payload->>'edge_score')::float DESC NULLS LAST
+            """
+        )
+        out: list[Candidate] = []
+        for row in rows:
+            f = _payload(row["forecast"])
+            c = _payload(row["consensus"]) if row["consensus"] is not None else {}
+            out.append(
+                Candidate(
+                    symbol=str(row["symbol"]),
+                    edge_score=float(f.get("edge_score", 0.0) or 0.0),
+                    direction_prob_up=float(f.get("direction_prob_up", 0.0) or 0.0),
+                    dispersion=float(f.get("dispersion", 0.0) or 0.0),
+                    forecast_at=row["ts"],
+                    outcome=c.get("outcome"),
+                    action=c.get("action"),
+                    veto_reason=c.get("veto_reason"),
+                )
+            )
+        return out
+
+    async def _gate(self, conn: Any) -> Reading[GateProgress]:
+        """The desk's OWN assessment, rendered - never recomputed here.
+
+        A second copy of the gate logic in the web tier would let this page
+        show 'ready' on evidence the desk itself refused.
+        """
+        row = await conn.fetchrow(
+            "SELECT ts, mode, to_mode, ready, summary, unmet, acks, killed, kill_reason "
+            "FROM desk_assessment ORDER BY ts DESC LIMIT 1"
+        )
+        if row is None:
+            return Reading.missing()
+        return Reading(
+            value=GateProgress(
+                mode=str(row["mode"]),
+                to_mode=row["to_mode"],
+                ready=bool(row["ready"]),
+                summary=str(row["summary"]),
+                unmet=list(_payload(row["unmet"]) or []),
+                acknowledgements=list(_payload(row["acks"]) or []),
+                killed=bool(row["killed"]),
+                kill_reason=row["kill_reason"],
+            ),
+            observed_at=row["ts"],
+        )
 
     async def trace(self, trace_id: str) -> list[dict[str, Any]]:
         return self.traces.get(trace_id, [])

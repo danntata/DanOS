@@ -127,6 +127,11 @@ class Snapshot:
     rejections: list[dict[str, Any]] = field(default_factory=list)
     event_counts: dict[str, int] = field(default_factory=dict)
 
+    # DESIGN.md §4, in the order the Overview answers them.
+    equity_today: Reading[EquityToday] = field(default_factory=Reading["EquityToday"].missing)
+    candidates: list[Candidate] = field(default_factory=list)
+    gate: Reading[GateProgress] = field(default_factory=Reading["GateProgress"].missing)
+
     @property
     def any_data(self) -> bool:
         """False on a system that has never run. The renderer leads with this
@@ -151,6 +156,78 @@ class Snapshot:
             if bad in statuses:
                 return bad
         return "live"
+
+
+@dataclass(frozen=True, slots=True)
+class EquityToday:
+    """The headline figure, and what it has done since midnight UTC.
+
+    `delta` is None rather than zero when there are too few samples to say -
+    a confident 0.00 on a desk that has reported once is a claim it is flat.
+    """
+
+    equity: Decimal
+    balance: Decimal
+    delta: Decimal | None
+    drawdown_pct: float
+    drawdown_cap_pct: float
+
+    @property
+    def drawdown_used_pct(self) -> float:
+        """How much of the ALLOWED drawdown has been used. The cap is what
+        demotes the desk, so distance to it is the number that matters."""
+        if self.drawdown_cap_pct <= 0:
+            return 0.0
+        return min(100.0, (self.drawdown_pct / self.drawdown_cap_pct) * 100.0)
+
+
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    """One symbol the desk is about to consider, ranked by Kronos edge.
+
+    DESIGN.md §4 asks for divergence flags "weighted heavily", so `diverged`
+    is carried separately from the outcome string: a divergence is a VETO, not
+    a low score, and it must not read as one more mediocre candidate on a
+    sorted list.
+    """
+
+    symbol: str
+    edge_score: float
+    direction_prob_up: float
+    dispersion: float
+    forecast_at: datetime
+    outcome: str | None = None
+    action: str | None = None
+    veto_reason: str | None = None
+
+    @property
+    def diverged(self) -> bool:
+        return self.outcome == "divergence"
+
+    @property
+    def undecided(self) -> bool:
+        """Forecast made, no decision recorded against it yet."""
+        return self.outcome is None
+
+
+@dataclass(frozen=True, slots=True)
+class GateProgress:
+    """How close the desk is to being ALLOWED real money.
+
+    `ready` means the evidence is sufficient for a human to consider - never
+    permission to act. Carried with `unmet` so a page cannot show one without
+    the other; a green figure beside a list of failures is how an operator
+    gets talked into a promotion the gate refused.
+    """
+
+    mode: str
+    to_mode: str | None
+    ready: bool
+    summary: str
+    unmet: list[str] = field(default_factory=list)
+    acknowledgements: list[str] = field(default_factory=list)
+    killed: bool = False
+    kill_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

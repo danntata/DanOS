@@ -192,6 +192,8 @@ _PAGE = """<!doctype html>
   .tag.agreement  { background: rgba(46,107,84,.13);  color: var(--sea); }
   .tag.partial    { background: rgba(168,131,78,.14); color: var(--brass); }
   .tag.kronos_only{ background: rgba(20,41,63,.09);   color: var(--navy-mid); }
+  ul.unmet { margin:.6rem 0 .4rem; padding-left:1.1rem; }
+  ul.unmet li { font-size:.85rem; color:var(--crimson); margin:.22rem 0; max-width:72ch; }
   .veto {
     display: block; margin-top: .3rem; font-size: .78rem;
     color: var(--crimson); font-style: italic; max-width: 60ch;
@@ -276,6 +278,26 @@ _PAGE = """<!doctype html>
   </div>
 
   <div class="grid">
+    <section class="panel wide" id="equity-panel">
+      <h3>Equity <span class="pill absent" id="equity-pill">absent</span></h3>
+      <div class="figure unknown" id="equity">—</div>
+      <div class="rows" id="equity-rows"></div>
+      <div class="meter" id="dd-meter"><i style="width:0%"></i></div>
+      <span class="label" id="dd-label">drawdown against the mandate cap</span>
+    </section>
+
+    <section class="panel wide">
+      <h3>Candidates <span class="stamp" id="cand-count"></span></h3>
+      <div class="scroll" id="candidates">
+        <div class="empty">No forecasts yet.</div>
+      </div>
+    </section>
+
+    <section class="panel wide">
+      <h3>Gate to the next mode <span class="pill absent" id="gate-pill">absent</span></h3>
+      <div id="gate"><div class="empty">The desk has not published an assessment.</div></div>
+    </section>
+
     <section class="panel">
       <h3>Execution mode <span class="pill absent" id="desk-pill">absent</span></h3>
       <div id="desk"></div>
@@ -522,11 +544,110 @@ async function showTrace(traceId) {
   }
 }
 
+function money(v) {
+  if (v === null || v === undefined) return null;
+  const n = Number(v);
+  return (n < 0 ? "-" : "") + "$" + Math.abs(n).toLocaleString(undefined,
+    { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function renderEquity(r) {
+  pill($("equity-pill"), r.status);
+  const v = r.value;
+  if (!v) {
+    $("equity").textContent = "—";
+    $("equity").className = "figure unknown";
+    $("equity-rows").innerHTML =
+      '<div class="row"><span>The desk has never reported equity.</span></div>';
+    $("dd-meter").firstElementChild.style.width = "0%";
+    $("dd-label").textContent = "no reading — not the same as no drawdown";
+    return;
+  }
+  $("equity").textContent = money(v.equity);
+  $("equity").className = "figure";
+
+  // delta is NULL, not zero, when today has one sample. A confident +$0.00 is
+  // a claim the desk is flat.
+  const delta = v.delta === null || v.delta === undefined
+    ? '<span class="muted">no change measurable yet — one sample today</span>'
+    : `<span>${Number(v.delta) > 0 ? "+" : ""}${esc(money(v.delta))}</span>`;
+
+  $("equity-rows").innerHTML = `
+    <div class="row"><span>today</span>${delta}</div>
+    <div class="row"><span>balance</span><span>${esc(money(v.balance))}</span></div>
+    <div class="row"><span>drawdown</span>
+      <span>${Number(v.drawdown_pct).toFixed(2)}%</span></div>`;
+
+  // Distance to the CAP, because the cap is what demotes the desk.
+  const used = Number(v.drawdown_used_pct) || 0;
+  const meter = $("dd-meter");
+  meter.classList.toggle("hot", used > 60);
+  meter.firstElementChild.style.width = Math.min(100, used).toFixed(1) + "%";
+  $("dd-label").textContent = v.drawdown_cap_pct > 0
+    ? `${used.toFixed(0)}% of the ${Number(v.drawdown_cap_pct).toFixed(1)}% mandate cap`
+    : "no mandate recorded — the cap is unknown, not unlimited";
+}
+
+function renderCandidates(rows) {
+  $("cand-count").textContent = rows.length ? rows.length + " symbols" : "";
+  if (!rows.length) {
+    $("candidates").innerHTML = '<div class="empty">No forecasts yet.</div>';
+    return;
+  }
+  // Already ordered by edge from the server. DESIGN.md weights divergence
+  // heavily, so a veto is a loud row rather than a low score - it is the
+  // machine stopping itself, not a weak setup.
+  $("candidates").innerHTML = `<table><thead><tr>
+      <th>Symbol</th><th>Edge</th><th>Up</th><th>Dispersion</th>
+      <th>Decision</th><th>Age</th>
+    </tr></thead><tbody>` + rows.map((c) => {
+    const outcome = c.undecided
+      ? '<span class="muted">no decision yet</span>'
+      : `<span class="tag ${esc(String(c.outcome))}">${esc(c.outcome)}</span>` +
+        (c.action ? ` ${esc(c.action)}` : "");
+    const veto = c.diverged && c.veto_reason
+      ? `<span class="veto">${esc(c.veto_reason)}</span>` : "";
+    const secs = (Date.now() - Date.parse(c.forecast_at)) / 1000;
+    return `<tr>
+      <td>${esc(c.symbol)}</td>
+      <td class="num">${Number(c.edge_score).toFixed(3)}</td>
+      <td class="num">${(Number(c.direction_prob_up) * 100).toFixed(0)}%</td>
+      <td class="num">${Number(c.dispersion).toFixed(4)}</td>
+      <td>${outcome}${veto}</td>
+      <td class="num">${esc(age(secs))}</td>
+    </tr>`;
+  }).join("") + "</tbody></table>";
+}
+
+function renderGate(r) {
+  pill($("gate-pill"), r.status);
+  const v = r.value;
+  if (!v) {
+    $("gate").innerHTML =
+      '<div class="empty">The desk has never published an assessment. ' +
+      'That is "we have not heard from it", not "not ready".</div>';
+    return;
+  }
+  const unmet = (v.unmet || []).map((u) => `<li>${esc(u)}</li>`).join("");
+  const acks = (v.acknowledgements || []).map((a) =>
+    `<li>${esc(a)} — must be acknowledged by a human, not earned by waiting</li>`).join("");
+  $("gate").innerHTML = `
+    <div class="row"><span>${esc(v.mode)} → ${esc(v.to_mode || "ceiling")}</span>
+      <span>${v.ready ? "ready for REVIEW" : "not ready"}</span></div>
+    ${v.killed ? `<div class="veto">KILLED: ${esc(v.kill_reason || "")}</div>` : ""}
+    ${unmet ? `<ul class="unmet">${unmet}</ul>` : ""}
+    ${acks ? `<ul class="unmet">${acks}</ul>` : ""}
+    <span class="label">promotion needs a named human; this pane cannot grant it</span>`;
+}
+
 async function refresh() {
   try {
     const res = await fetch("/api/snapshot", { cache: "no-store" });
     const d = await res.json();
     renderBanner(d);
+    renderEquity(d.equity_today);
+    renderCandidates(d.candidates || []);
+    renderGate(d.gate);
     renderDesk(d.desk);
     renderBudget(d.budget);
     renderFreshness(d.freshness);
