@@ -206,6 +206,10 @@ class LlmCouncil:
             stance=verdict.stance,
             confidence=verdict.confidence,
             agent_votes=verdict.votes,
+            # Carried onto the verdict so the consensus stage does not have to
+            # re-read the request. Without an independent basis a contrary
+            # stance is not a divergence, and consensus.classify enforces that.
+            had_independent_basis=request.has_independent_basis,
             transcript_ref=verdict.reasoning[:500],
             tokens_in=tokens_in,
             tokens_out=tokens_out,
@@ -255,11 +259,48 @@ class _Verdict:
     reasoning: str
 
 
+MAX_HEADLINES_IN_PROMPT = 8
+MAX_SUMMARY_CHARS = 280
+
+
+def _context_block(request: DebateRequest) -> str:
+    """The news and macro the council reasons from - or an explicit admission
+    that there is none.
+
+    THE ABSENT CASE IS SPELLED OUT, not left blank. This prompt used to ask
+    "does the current market context corroborate this?" while supplying no
+    context at all, so the model answered from the forecast summary and its
+    own priors and returned a confident stance. Saying "you have been given no
+    context" is what makes abstention the obvious answer instead of invention.
+    """
+    context = request.context
+    if context is None or context.is_empty:
+        return (
+            "MARKET CONTEXT: NONE AVAILABLE. You have been given no news, no "
+            "macro readings and no fundamentals for this symbol - only the "
+            "model's own output above. You cannot corroborate or contradict it "
+            "from information you do not have. Abstain unless the forecast is "
+            "internally implausible on its face.\n\n"
+        )
+
+    lines = [f"MARKET CONTEXT (fetched {context.fetched_at.isoformat()}):"]
+    for item in context.headlines[:MAX_HEADLINES_IN_PROMPT]:
+        summary = (item.summary or "")[:MAX_SUMMARY_CHARS]
+        lines.append(
+            f"- [{item.published_at.isoformat()}] {item.title} ({item.source})"
+            + (f" - {summary}" if summary else "")
+        )
+    for key, value in context.macro.items():
+        lines.append(f"- MACRO {key}: {value}")
+    return "\n".join(lines) + "\n\n"
+
+
 def _user_prompt(request: DebateRequest) -> str:
     return (
         f"Quantitative forecast:\n{request.forecast_summary}\n\n"
+        f"{_context_block(request)}"
         f"Symbol: {request.symbol}\n"
-        f"Does the current market context corroborate this, contradict it, or "
+        f"Does the context above corroborate this forecast, contradict it, or "
         f"is it genuinely unclear? Reply with the JSON object only."
     )
 

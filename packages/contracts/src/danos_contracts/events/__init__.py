@@ -15,6 +15,8 @@ from danos_contracts.events.decision import (
     DebateRequest,
     DebateVerdict,
     GovernorBudget,
+    MarketContext,
+    NewsItem,
 )
 from danos_contracts.events.forecast import ForecastBenchmark, KronosForecast
 from danos_contracts.events.market import MarketSnapshot, MarketStale
@@ -32,6 +34,8 @@ __all__ = [
     "CandidateRanked",
     "ConsensusScore",
     "DebateRequest",
+    "MarketContext",
+    "NewsItem",
     "DebateVerdict",
     "Fill",
     "ForecastBenchmark",
@@ -48,6 +52,11 @@ __all__ = [
     "VaultKeyChanged",
 ]
 
+# EVENTS ONLY. `MarketContext` and `NewsItem` are exported for callers but are
+# deliberately NOT here: they are value objects carried inside DebateRequest,
+# not things that appear on the bus with their own trace. The registry maps an
+# event name to its model, and a member without an EVENT breaks it loudly -
+# which is how this list stays honest about what an event is.
 _MODELS: list[type[BaseModel]] = [
     MarketSnapshot,
     MarketStale,

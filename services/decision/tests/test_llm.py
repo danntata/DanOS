@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
 import httpx
 import pytest
 from danos_contracts import ConsensusOutcome, Side
-from danos_contracts.events import DebateRequest
+from danos_contracts.events import DebateRequest, MarketContext, NewsItem
 from danos_decision import (
     Council,
     CouncilError,
@@ -365,3 +366,47 @@ class TestTheKeyIsNotLeaked:
         assert seen["auth"] == "Bearer test-key-not-real"
         assert "test-key-not-real" not in seen["url"], "never in a URL"
         assert "test-key-not-real" not in seen["body"], "never in the body"
+
+
+class TestTheVerdictReportsWhatItKnew:
+    """`had_independent_basis` decides whether a contrary stance becomes a
+    VETO or merely sizes down. Hardcoding it to True survived every test that
+    built a DebateVerdict directly - the council's own wiring was uncovered.
+    """
+
+    async def test_no_context_produces_a_verdict_that_says_so(self) -> None:
+        verdict = await council_returning(GOOD_BODY).deliberate(REQUEST)
+        assert verdict.had_independent_basis is False
+
+    async def test_real_context_produces_a_verdict_that_says_so(self) -> None:
+        with_news = REQUEST.model_copy(
+            update={
+                "context": MarketContext(
+                    symbol="XAUUSD",
+                    fetched_at=datetime.now(UTC),
+                    headlines=[
+                        NewsItem(
+                            published_at=datetime.now(UTC),
+                            title="Dollar firms after hawkish minutes",
+                            source="wire",
+                        )
+                    ],
+                    source="test",
+                )
+            }
+        )
+        verdict = await council_returning(GOOD_BODY).deliberate(with_news)
+        assert verdict.had_independent_basis is True
+
+    async def test_an_empty_context_object_does_not_claim_a_basis(self) -> None:
+        """A news outage returns an empty MarketContext rather than raising, so
+        the desk keeps trading on bars. The object existing is not information."""
+        empty = REQUEST.model_copy(
+            update={
+                "context": MarketContext(
+                    symbol="XAUUSD", fetched_at=datetime.now(UTC), source="test"
+                )
+            }
+        )
+        verdict = await council_returning(GOOD_BODY).deliberate(empty)
+        assert verdict.had_independent_basis is False

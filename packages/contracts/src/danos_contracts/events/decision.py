@@ -11,6 +11,7 @@ bill after the fact.
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 from typing import ClassVar
 
@@ -32,6 +33,50 @@ class CandidateRanked(BaseModel):
     threshold: float = Field(ge=0.0, description="Below this, no debate is requested")
 
 
+class NewsItem(BaseModel):
+    """One headline the council is allowed to reason from."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    published_at: datetime
+    title: str
+    source: str
+    summary: str | None = None
+    url: str | None = None
+
+
+class MarketContext(BaseModel):
+    """What the council knows that Kronos does not.
+
+    THIS IS THE SECOND EPISTEMOLOGY. The divergence rule compares a narrative
+    view against a quantitative one, and it is only a comparison if the two
+    were formed from DIFFERENT information. A council handed nothing but
+    `forecast_summary` is a language model paraphrasing Kronos's own numbers -
+    its "disagreement" would be disagreement with arithmetic it was shown, not
+    a second opinion.
+
+    `fetched_at` travels with it because stale news is worse than none: a
+    council reasoning from yesterday's headlines about today's move is
+    confidently wrong in a way that reads as insight.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    symbol: str
+    fetched_at: datetime
+    headlines: list[NewsItem] = Field(default_factory=list)
+    macro: dict[str, str] = Field(
+        default_factory=dict,
+        description="Named macro readings, as strings - a rate is not a float here",
+    )
+    source: str = Field(description="Which provider produced this, for the audit trail")
+
+    @property
+    def is_empty(self) -> bool:
+        """No headlines AND no macro. The council has nothing independent."""
+        return not self.headlines and not self.macro
+
+
 class DebateRequest(BaseModel):
     """Only emitted AFTER the governor grants budget. No grant, no debate."""
 
@@ -47,11 +92,36 @@ class DebateRequest(BaseModel):
         description="Pre-computed numeric context injected into the prompt. Replaces "
         "the technical analyst reasoning through raw OHLCV arrays."
     )
+    context: MarketContext | None = Field(
+        default=None,
+        description=(
+            "News and macro the council reasons from. None means the data fabric "
+            "gave us nothing - the council can still abstain or agree, but it "
+            "cannot VETO on a divergence, because it has no independent basis "
+            "for one."
+        ),
+    )
+
+    @property
+    def has_independent_basis(self) -> bool:
+        """Whether a divergence from this debate would mean anything.
+
+        Without it the council saw only Kronos's own output, so a contrary
+        stance is the model arguing with arithmetic rather than a second
+        epistemology disagreeing with the first.
+        """
+        return self.context is not None and not self.context.is_empty
 
 
 class DebateVerdict(BaseModel):
     EVENT: ClassVar[str] = "debate.verdict.v1"
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # Whether the council had anything to reason from beyond Kronos's numbers.
+    # Carried on the VERDICT, not just the request, because the consensus stage
+    # needs it and reading it back off a separate event would be a second
+    # source of truth about one debate.
+    had_independent_basis: bool = True
 
     symbol: str
     stance: Side | None = Field(description="None means the council declined to take a side")

@@ -78,6 +78,20 @@ def classify(
         )
 
     if verdict.stance is not quant_side:
+        # A DIVERGENCE REQUIRES TWO EPISTEMOLOGIES. If the council was handed
+        # nothing but Kronos's own summary, its contrary stance is a language
+        # model arguing with arithmetic it was shown - not a second view of the
+        # world. Treating that as a veto would give the loudest weight in the
+        # system to the least informed opinion in it, and treating it as
+        # AGREEMENT would be worse still.
+        #
+        # So it degrades to PARTIAL: the desk sizes down because the two halves
+        # did not line up, and does not claim a veto it cannot justify.
+        if not verdict.had_independent_basis:
+            return (
+                ConsensusOutcome.PARTIAL,
+                None,
+            )
         return (
             ConsensusOutcome.DIVERGENCE,
             (

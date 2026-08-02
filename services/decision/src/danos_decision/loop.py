@@ -41,6 +41,7 @@ from danos_contracts.events import (
     DebateVerdict,
     GovernorBudget,
     KronosForecast,
+    MarketContext,
 )
 
 from danos_decision import consensus
@@ -139,9 +140,17 @@ async def run_cycle(
     council: Council | None,
     max_dispersion: float,
     sizing: DebateSizing | None = None,
+    contexts: dict[str, MarketContext] | None = None,
 ) -> CycleResult:
-    """Run one full decision cycle. Pure with respect to I/O except the council."""
+    """Run one full decision cycle. Pure with respect to I/O except the council.
+
+    `contexts` is the council's SECOND epistemology - news and macro per
+    symbol. Absent, the council sees only Kronos's own summary, and a contrary
+    stance from it is a model arguing with arithmetic rather than a second view
+    of the world. `consensus.classify` refuses to call that a divergence.
+    """
     sizing = sizing or DebateSizing()
+    contexts = contexts or {}
     notes: list[str] = []
 
     # No council configured is not an error and not a degradation: it is the
@@ -173,6 +182,7 @@ async def run_cycle(
                 governor=governor,
                 sizing=sizing,
                 notes=notes,
+                context=contexts.get(candidate.forecast.symbol),
             )
             match outcome:
                 case DebateOutcome.COMPLETED:
@@ -204,6 +214,7 @@ async def _debate(
     governor: TokenGovernor,
     sizing: DebateSizing,
     notes: list[str],
+    context: MarketContext | None,
 ) -> tuple[DebateOutcome, DebateVerdict | None]:
     """Grant, then deliberate.
 
@@ -229,6 +240,7 @@ async def _debate(
         estimated_tokens=grant.estimated_tokens,
         snapshot_id=forecast.snapshot_id,
         forecast_summary=summarize(forecast),
+        context=context,
     )
 
     try:

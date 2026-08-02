@@ -7,7 +7,13 @@ from decimal import Decimal
 
 import pytest
 from danos_contracts import ConsensusOutcome, Side
-from danos_contracts.events import DebateVerdict, KronosForecast
+from danos_contracts.events import (
+    DebateRequest,
+    DebateVerdict,
+    KronosForecast,
+    MarketContext,
+    NewsItem,
+)
 from danos_decision import (
     GrantDecision,
     RankingPolicy,
@@ -489,3 +495,137 @@ class TestSpendIsPersisted:
             trace_id="t", model="m", actual_tokens_in=10, actual_tokens_out=5
         )
         assert gov.ledger.spent_usd < before
+
+
+def context(symbol: str = "XAUUSD", *, empty: bool = False) -> MarketContext:
+    if empty:
+        return MarketContext(symbol=symbol, fetched_at=datetime.now(UTC), source="test")
+    return MarketContext(
+        symbol=symbol,
+        fetched_at=datetime.now(UTC),
+        headlines=[
+            NewsItem(
+                published_at=datetime.now(UTC),
+                title="Gold slides as the dollar firms on hawkish minutes",
+                source="test-wire",
+            )
+        ],
+        macro={"dxy": "104.2"},
+        source="test",
+    )
+
+
+class TestADivergenceNeedsTwoEpistemologies:
+    """The divergence rule is the most valuable line in the system, and it was
+    unable to do its job for the whole of M3.
+
+    DebateRequest carried exactly one piece of context - `forecast_summary`,
+    Kronos's own numbers restated. So the "narrative half" was a language model
+    paraphrasing the quantitative half. A contrary stance from it meant the
+    model disagreed with arithmetic it had been shown, not that two views of
+    the world disagreed - and the desk vetoed on it.
+    """
+
+    def test_a_contrary_stance_WITHOUT_context_is_not_a_divergence(self) -> None:
+        """It degrades to PARTIAL: the desk sizes down because the halves did
+        not line up, and does not claim a veto it cannot justify."""
+        fc = forecast(prob_up=0.85)
+        v = DebateVerdict(
+            symbol="XAUUSD", stance=Side.SELL, confidence=0.8,
+            agent_votes={}, transcript_ref="", tokens_in=1, tokens_out=1,
+            cost_usd_actual=Decimal(0), model="m",
+            had_independent_basis=False,
+        )
+        outcome, veto = classify(fc, v)
+        assert outcome is ConsensusOutcome.PARTIAL
+        assert veto is None
+
+    def test_the_SAME_stance_WITH_context_is_a_divergence(self) -> None:
+        """The identical disagreement, from a council that actually saw news,
+        is the veto the rule exists for."""
+        fc = forecast(prob_up=0.85)
+        v = DebateVerdict(
+            symbol="XAUUSD", stance=Side.SELL, confidence=0.8,
+            agent_votes={}, transcript_ref="", tokens_in=1, tokens_out=1,
+            cost_usd_actual=Decimal(0), model="m",
+            had_independent_basis=True,
+        )
+        outcome, veto = classify(fc, v)
+        assert outcome is ConsensusOutcome.DIVERGENCE
+        assert veto and "epistemologies" in veto
+
+    def test_agreement_is_unaffected_by_the_lack_of_context(self) -> None:
+        """Only the VETO needs an independent basis. A council that agrees adds
+        no claim the quantitative half did not already make."""
+        fc = forecast(prob_up=0.85)
+        v = DebateVerdict(
+            symbol="XAUUSD", stance=Side.BUY, confidence=0.9,
+            agent_votes={}, transcript_ref="", tokens_in=1, tokens_out=1,
+            cost_usd_actual=Decimal(0), model="m",
+            had_independent_basis=False,
+        )
+        assert classify(fc, v)[0] is ConsensusOutcome.AGREEMENT
+
+
+class TestWhatCountsAsAnIndependentBasis:
+    def test_no_context_at_all(self) -> None:
+        req = debate_request(ctx=None)
+        assert req.has_independent_basis is False
+
+    def test_an_EMPTY_context_object_is_still_nothing(self) -> None:
+        """A news outage returns a MarketContext with no headlines rather than
+        raising, so the desk keeps trading on bars. The object existing must
+        not be mistaken for the council having information."""
+        req = debate_request(ctx=context(empty=True))
+        assert req.has_independent_basis is False
+
+    def test_headlines_are_an_independent_basis(self) -> None:
+        assert debate_request(ctx=context()).has_independent_basis is True
+
+    def test_macro_alone_is_enough(self) -> None:
+        only_macro = MarketContext(
+            symbol="XAUUSD", fetched_at=datetime.now(UTC),
+            macro={"dxy": "104.2"}, source="test",
+        )
+        assert debate_request(ctx=only_macro).has_independent_basis is True
+
+
+class TestThePromptSaysWhenItKnowsNothing:
+    def test_the_absent_case_is_spelled_out(self) -> None:
+        """The prompt used to ask "does the current market context corroborate
+        this?" while supplying none, so the model answered from its priors and
+        returned a confident stance. Saying so makes abstention the obvious
+        answer instead of invention."""
+        from danos_decision.llm import _user_prompt
+
+        text = _user_prompt(debate_request(ctx=None))
+        assert "NONE AVAILABLE" in text
+        assert "Abstain" in text
+
+    def test_the_headlines_reach_the_prompt(self) -> None:
+        from danos_decision.llm import _user_prompt
+
+        text = _user_prompt(debate_request(ctx=context()))
+        assert "dollar firms" in text
+        assert "dxy" in text
+
+    def test_the_fetch_time_reaches_the_prompt(self) -> None:
+        """Stale news is worse than none: a council reasoning from yesterday's
+        headlines about today's move is confidently wrong in a way that reads
+        as insight."""
+        from danos_decision.llm import _user_prompt
+
+        ctx = context()
+        assert ctx.fetched_at.isoformat() in _user_prompt(debate_request(ctx=ctx))
+
+
+def debate_request(*, ctx: MarketContext | None) -> DebateRequest:
+    return DebateRequest(
+        symbol="XAUUSD",
+        edge_score=0.9,
+        budget_granted_usd=Decimal("0.05"),
+        estimated_tokens=10_000,
+        snapshot_id="snap-1",
+        forecast_summary="p50 3355, up 85%",
+        context=ctx,
+    )

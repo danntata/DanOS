@@ -31,12 +31,16 @@ and tests/test_architecture.py fails the build if anyone breaks it.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
 import httpx
 from danos_contracts import AssetClass
+from danos_contracts.events import MarketContext, NewsItem
+
+log = logging.getLogger("danos.data.providers")
 
 
 class ProviderError(RuntimeError):
@@ -348,3 +352,128 @@ def infer_asset_class(symbol: str) -> AssetClass:
         f"If this is a crypto instrument, that is deliberate: DanOS does not trade crypto."
     )
     raise ProviderError(msg)
+
+
+@runtime_checkable
+class ContextSource(Protocol):
+    """News and macro for one symbol. The council's SECOND epistemology.
+
+    Separate from `MarketData` on purpose: bars and headlines fail
+    independently, come from different places, and one being absent must not
+    take the other down. The desk can trade on bars with no news; it must not
+    debate on news it does not have.
+    """
+
+    name: str
+
+    async def context(self, symbol: str) -> MarketContext:  # pragma: no cover - protocol
+        ...
+
+
+class OpenBBContextSource:
+    """News and macro from `openbb-api`, over HTTP, out-of-process.
+
+    OUT-OF-PROCESS IS A LICENCE REQUIREMENT, not a preference. OpenBB is
+    AGPL-3.0 and its network clause reaches a modified version served over a
+    network; DanOS never imports it, and tests/test_architecture.py fails the
+    build on `import openbb`. This class speaks to a container.
+
+    IT RETURNS AN EMPTY CONTEXT RATHER THAN RAISING. A news outage is not a
+    reason to stop trading - the quantitative half is unaffected. But it IS a
+    reason to stop vetoing on divergence, which is why `MarketContext.is_empty`
+    exists and why the caller must look at it rather than assume a context
+    object means context.
+    """
+
+    name = "openbb"
+
+    def __init__(self, base_url: str, *, timeout: float = 15.0, limit: int = 8) -> None:
+        self._base = base_url.rstrip("/")
+        self._timeout = httpx.Timeout(timeout)
+        self._limit = limit
+
+    async def healthy(self) -> bool:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
+                resp = await client.get(f"{self._base}/")
+        except httpx.HTTPError:
+            return False
+        return resp.status_code < httpx.codes.INTERNAL_SERVER_ERROR
+
+    async def context(self, symbol: str) -> MarketContext:
+        headlines = await self._headlines(symbol)
+        return MarketContext(
+            symbol=symbol,
+            fetched_at=datetime.now(UTC),
+            headlines=headlines,
+            macro={},
+            source=self.name,
+        )
+
+    async def _headlines(self, symbol: str) -> list[NewsItem]:
+        params = {"symbol": symbol, "limit": str(self._limit)}
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout) as client:
+                resp = await client.get(
+                    f"{self._base}/api/v1/news/company", params=params
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            # EMPTY, not an exception. See the class docstring: the desk keeps
+            # trading on bars; it just stops claiming a narrative view.
+            log.warning(
+                "openbb news unavailable for %s (%s); the council will have no "
+                "independent basis and cannot veto on divergence",
+                symbol,
+                type(exc).__name__,
+            )
+            return []
+
+        rows = payload.get("results", payload if isinstance(payload, list) else [])
+        out: list[NewsItem] = []
+        for row in rows[: self._limit]:
+            title = row.get("title")
+            raw_ts = row.get("date") or row.get("published_at") or row.get("ts")
+            if not title or raw_ts is None:
+                # A headline with no timestamp cannot be judged for staleness,
+                # and stale news is worse than none.
+                continue
+            try:
+                published = (
+                    datetime.fromisoformat(str(raw_ts))
+                    if isinstance(raw_ts, str)
+                    else raw_ts
+                )
+            except ValueError:
+                continue
+            out.append(
+                NewsItem(
+                    published_at=published,
+                    title=str(title),
+                    source=str(row.get("source") or "openbb"),
+                    summary=row.get("text") or row.get("summary"),
+                    url=row.get("url"),
+                )
+            )
+        return out
+
+
+class NoContextSource:
+    """Explicitly no context. Opt-in, never a fallback.
+
+    Exists so "we chose to run without a data fabric" is a configuration a
+    reader can see, rather than the silent state the system was in for the
+    whole of M3 - a council debating Kronos's own numbers while the divergence
+    rule reported vetoes it had no basis for.
+    """
+
+    name = "none"
+
+    async def healthy(self) -> bool:
+        return True
+
+    async def context(self, symbol: str) -> MarketContext:
+        return MarketContext(
+            symbol=symbol, fetched_at=datetime.now(UTC), source=self.name
+        )
