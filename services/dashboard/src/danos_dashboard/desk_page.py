@@ -209,6 +209,8 @@ _PAGE = """<!doctype html>
         <a href="/">Mission Control</a>
         &nbsp;·&nbsp;
         <a href="/desk" aria-current="page">Desk</a>
+        &nbsp;·&nbsp;
+        <a href="/console">Consoles</a>
       </nav>
       <select id="window" aria-label="Time window">
         <option value="24">24 hours</option>

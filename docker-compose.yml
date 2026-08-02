@@ -223,6 +223,10 @@ services:
     environment:
       # A READ-ONLY role (db/migrations/004). The route table has no mutating
       # verb and a test enforces that; this grant is the second lock.
+      # The engine consoles call the MCP surfaces in-process, over the same
+      # narrow read-only role an external MCP client uses - so the browser and
+      # Claude Code cannot disagree about what the system says.
+      DANOS_MCP_DSN: postgresql://danos_mcp:${DANOS_MCP_PASSWORD}@timescale:5432/${DANOS_DB_NAME:-danos}
       DANOS_DASHBOARD_DSN: postgresql://danos_dashboard:${DANOS_DASHBOARD_PASSWORD}@timescale:5432/${DANOS_DB_NAME:-danos}
       DANOS_UI_PASSWORD_HASH: ${DANOS_UI_PASSWORD_HASH:?run ./scripts/set-ui-password.sh - the surfaces refuse to serve without one}
       DANOS_UI_SESSION_SECRET: ${DANOS_UI_SESSION_SECRET:?run ./scripts/set-ui-password.sh}

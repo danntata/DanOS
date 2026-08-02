@@ -7,6 +7,7 @@ dependencies = [
     "danos-contracts",
     "danos-webauth",
     "danos-data",
+    "danos-mcp",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
 ]

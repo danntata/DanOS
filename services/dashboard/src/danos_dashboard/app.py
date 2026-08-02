@@ -13,6 +13,7 @@ cannot break because a third party changed a URL.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from collections.abc import AsyncIterator
@@ -24,9 +25,10 @@ from typing import Any
 
 from danos_webauth import build_auth
 from danos_webauth.middleware import install_auth
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from danos_dashboard.console_page import render_console_page
 from danos_dashboard.desk_page import render_desk_page
 from danos_dashboard.page import render_page
 from danos_dashboard.readmodel import DashboardSource, DeskDetail, Snapshot
@@ -108,6 +110,31 @@ def desk_to_json(detail: DeskDetail, now: datetime | None = None) -> dict[str, A
     }
 
 
+def _unwrap(result: Any) -> Any:
+    """Pull the payload out of whatever shape the MCP SDK returned.
+
+    `call_tool` has returned a tuple, a result object with
+    `structured_content`, and a list of content blocks across SDK versions.
+    Handled defensively HERE rather than at four call sites, and it falls back
+    to the string form rather than losing the answer - a console that shows
+    nothing because the wrapper changed is worse than one showing raw text.
+    """
+    if isinstance(result, tuple) and len(result) == 2:
+        result = result[1]
+    structured = getattr(result, "structured_content", None)
+    if structured is not None:
+        return structured
+    content = getattr(result, "content", None)
+    if isinstance(content, list) and content:
+        text = getattr(content[0], "text", None)
+        if text is not None:
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+    return result if isinstance(result, dict | list | str | int | float | bool) else str(result)
+
+
 def create_app(source: DashboardSource | None = None) -> FastAPI:
     resolved: dict[str, DashboardSource | None] = {"source": source}
 
@@ -156,6 +183,96 @@ def create_app(source: DashboardSource | None = None) -> FastAPI:
     async def api_snapshot() -> JSONResponse:
         snap = await _source().snapshot()
         return JSONResponse(snapshot_to_json(snap))
+
+    # ── engine consoles (DESIGN.md §4) ──────────────────────────────────────
+    #
+    # GET, NOT POST, and that is not a cosmetic choice. This service has no
+    # mutating verb and a test walks the route table to keep it that way - a
+    # dashboard that can also steer is a second control plane with none of the
+    # desk's safety ordering behind it. Every MCP tool is read-only by
+    # construction, so a read verb is the honest one, and the invariant
+    # survives without being argued about.
+    #
+    # The console calls the SAME MCPServer objects an external MCP client
+    # reaches. One implementation, so the browser and Claude Code cannot
+    # disagree about what the system says.
+    console: dict[str, Any] = {"server": None}
+
+    async def _console() -> Any:
+        if console["server"] is None:
+            from danos_mcp import ReadOnlyDb
+            from danos_mcp.__main__ import _compose
+
+            dsn = os.environ.get("DANOS_MCP_DSN", "")
+            if not dsn:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "DANOS_MCP_DSN is not set, so the engine consoles have "
+                        "no database. Nothing was queried."
+                    ),
+                )
+            console["server"] = await _compose(ReadOnlyDb(dsn))
+        return console["server"]
+
+    @app.get("/console", response_class=HTMLResponse)
+    async def console_page() -> HTMLResponse:
+        return HTMLResponse(render_console_page())
+
+    @app.get("/api/console/tools")
+    async def console_tools() -> JSONResponse:
+        """Every tool, its description and its argument schema.
+
+        The page renders the form from THIS, so a tool added to an MCP surface
+        appears in the console without anyone editing the console - and one
+        removed disappears, rather than leaving a button that 404s.
+        """
+        server = await _console()
+        tools = await server.list_tools()
+        return JSONResponse(
+            [
+                {
+                    "name": t.name,
+                    "description": t.description,
+                    "schema": t.input_schema,
+                    "read_only": bool(t.annotations and t.annotations.read_only_hint),
+                }
+                for t in tools
+            ]
+        )
+
+    @app.get("/api/console/call/{tool}")
+    async def console_call(tool: str, request: Request) -> JSONResponse:
+        """Invoke one read-only tool. Arguments come from the query string.
+
+        Errors are RETURNED, not raised into a 500. The console is a debugging
+        surface; "the tool failed and here is what it said" is the answer, and
+        a stack trace in a browser console is not.
+        """
+        server = await _console()
+        names = {t.name for t in await server.list_tools()}
+        if tool not in names:
+            raise HTTPException(status_code=404, detail=f"no such tool: {tool}")
+
+        args: dict[str, Any] = {}
+        for key, raw in request.query_params.items():
+            if raw == "":
+                continue
+            try:
+                args[key] = json.loads(raw)
+            except ValueError:
+                # A bare string is the common case: symbol=XAUUSD.
+                args[key] = raw
+
+        try:
+            result = await server.call_tool(tool, args)
+        except Exception as exc:  # noqa: BLE001 - a tool error is a result here
+            log.warning("console tool %s failed: %s", tool, type(exc).__name__)
+            return JSONResponse(
+                {"ok": False, "tool": tool, "error": f"{type(exc).__name__}: {exc}"},
+                status_code=200,
+            )
+        return JSONResponse({"ok": True, "tool": tool, "args": args, "result": _unwrap(result)})
 
     @app.get("/desk", response_class=HTMLResponse)
     async def desk() -> HTMLResponse:

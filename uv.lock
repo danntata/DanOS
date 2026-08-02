@@ -333,6 +333,7 @@ source = { editable = "services/dashboard" }
 dependencies = [
     { name = "danos-contracts" },
     { name = "danos-data" },
+    { name = "danos-mcp" },
     { name = "danos-webauth" },
     { name = "fastapi" },
     { name = "uvicorn", extra = ["standard"] },
@@ -342,6 +343,7 @@ dependencies = [
 requires-dist = [
     { name = "danos-contracts", editable = "packages/contracts" },
     { name = "danos-data", editable = "services/data" },
+    { name = "danos-mcp", editable = "services/mcp" },
     { name = "danos-webauth", editable = "packages/webauth" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },

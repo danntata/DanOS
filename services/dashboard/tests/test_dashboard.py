@@ -249,3 +249,119 @@ class TestThePage:
         page = render_page()
         assert ".banner.live   { display: none; }" in page
         assert "No data yet" in page
+
+
+class TestEngineConsoles:
+    """DESIGN.md §4: one tab per engine, generic MCP tool-caller.
+
+    The console calls the SAME MCPServer objects an external MCP client
+    reaches, so the browser and Claude Code cannot disagree about what the
+    system says.
+    """
+
+    async def test_the_console_needs_a_session(self) -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app(FakeSource())), base_url="http://ui"
+        ) as anon:
+            assert (await anon.get("/console")).status_code == 401
+            assert (await anon.get("/api/console/tools")).status_code == 401
+
+    async def test_it_uses_GET_so_the_read_only_guarantee_survives(self) -> None:
+        """This service has no mutating verb and a test enforces it. Every MCP
+        tool is read-only by construction, so a read verb is the honest one -
+        and the invariant holds without being argued about."""
+        app = create_app(FakeSource())
+        console = [r for r in app.routes if "/console" in getattr(r, "path", "")]
+        assert console
+        for route in console:
+            methods: set[str] = getattr(route, "methods", set()) or set()
+            path = getattr(route, "path", "?")
+            assert methods <= {"GET", "HEAD"}, f"{path} exposes {methods}"
+
+    async def test_no_database_is_a_503_that_says_so(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A console whose buttons silently return nothing is worse than one
+        saying it cannot reach the engines."""
+        monkeypatch.delenv("DANOS_MCP_DSN", raising=False)
+        resp = await get(None, "/api/console/tools")
+        assert resp.status_code == 503
+        assert "DANOS_MCP_DSN" in resp.json()["detail"]
+
+    async def test_it_is_reachable_from_mission_control(self) -> None:
+        resp = await get(None, "/")
+        assert 'href="/console"' in resp.text
+
+    def test_the_page_builds_its_forms_from_the_TOOL_SCHEMA(self) -> None:
+        """Generic on purpose. A hand-written form per tool is four surfaces of
+        drift waiting to happen, on the screen you reach for when you do not
+        trust the others."""
+        from danos_dashboard.console_page import render_console_page
+
+        page = render_console_page()
+        assert "schema" in page
+        assert "/api/console/tools" in page
+        # No tool name is hardcoded into the form builder.
+        assert "desk_pnl" not in page
+
+
+class TestTheResultUnwrapper:
+    """`call_tool` has returned a tuple, an object with structured_content, and
+    a list of content blocks across SDK versions. A console that shows nothing
+    because the wrapper changed is worse than one showing raw text."""
+
+    def test_a_structured_result_is_used_directly(self) -> None:
+        from danos_dashboard.app import _unwrap
+
+        class R:
+            structured_content = {"pnl": "80"}
+
+        assert _unwrap(R()) == {"pnl": "80"}
+
+    def test_a_tuple_is_unpacked(self) -> None:
+        from danos_dashboard.app import _unwrap
+
+        class R:
+            structured_content = {"ok": True}
+
+        assert _unwrap(([], R())) == {"ok": True}
+
+    def test_a_text_content_block_is_parsed(self) -> None:
+        from danos_dashboard.app import _unwrap
+
+        class Block:
+            text = '{"mode": "shadow"}'
+
+        class R:
+            structured_content = None
+            content = [Block()]
+
+        assert _unwrap(R()) == {"mode": "shadow"}
+
+    def test_unparseable_text_is_returned_rather_than_lost(self) -> None:
+        from danos_dashboard.app import _unwrap
+
+        class Block:
+            text = "not json at all"
+
+        class R:
+            structured_content = None
+            content = [Block()]
+
+        assert _unwrap(R()) == "not json at all"
+
+    async def test_the_tool_list_actually_SERIALISES(self) -> None:
+        """`inputSchema` vs `input_schema` - the SDK uses snake_case and the
+        endpoint 500'd on the camelCase name. Every other console test passed:
+        they check auth, verbs and the page, none of which touch a Tool object.
+
+        This one builds the payload the way the endpoint does, so a renamed
+        SDK field fails here rather than in a browser.
+        """
+        from danos_mcp import ReadOnlyDb, build_all
+
+        for server in build_all(ReadOnlyDb("")).values():
+            for tool in await server.list_tools():
+                assert tool.input_schema is not None
+                assert tool.annotations is not None
+                assert isinstance(tool.name, str)
