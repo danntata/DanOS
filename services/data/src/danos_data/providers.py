@@ -411,12 +411,32 @@ class OpenBBContextSource:
         )
 
     async def _headlines(self, symbol: str) -> list[NewsItem]:
-        params = {"symbol": symbol, "limit": str(self._limit)}
+        """WORLD news for FX and metals, COMPANY news for equities.
+
+        `/news/company` is an equity endpoint. XAUUSD is not a company, so
+        asking it about gold returns nothing - and an empty context now
+        correctly disables the divergence veto, which would have made this look
+        like "no news today" rather than "we asked the wrong endpoint". A
+        silent right answer for a wrong reason is the hardest kind to find.
+        """
+        # GUARDED. `infer_asset_class` RAISES on anything it cannot classify -
+        # that is deliberate on the order path, where an unclassifiable
+        # instrument must never trade. Here it would turn an unfamiliar symbol
+        # into a silent "no context" via the caller's broad except, which is
+        # exactly the failure this method was just fixed for.
+        try:
+            equity = infer_asset_class(symbol) is AssetClass.EQUITY
+        except ProviderError:
+            equity = False
+        path = "/api/v1/news/company" if equity else "/api/v1/news/world"
+        params = (
+            {"symbol": symbol, "limit": str(self._limit)}
+            if equity
+            else {"limit": str(self._limit)}
+        )
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.get(
-                    f"{self._base}/api/v1/news/company", params=params
-                )
+                resp = await client.get(f"{self._base}{path}", params=params)
                 resp.raise_for_status()
                 payload = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
