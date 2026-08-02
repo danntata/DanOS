@@ -12,19 +12,12 @@ down". Written inline, a missing row means the debate did not happen.
 BOTH WRITES FAIL SOFT. Bookkeeping must never turn a completed debate into an
 exception on the trading path - but both log loudly, because an unrecorded
 debate is one the trace screen cannot explain.
+
+For `token_spend` the stakes are higher than reporting: the governor keeps its
+ledger in memory and the runner builds a fresh governor on every start, so
+without this table the daily cap reset to zero on every restart.
 """
 
-_SPEND_DOC = """The durable half of the token budget.
-
-`token_spend` existed in migration 001 from the beginning, was read by the
-Fincept views and by mcp-governor, and was written by NOTHING. The governor
-kept its ledger in memory and the runner constructed a fresh governor on every
-start, so the daily cap reset to zero on every restart - and a crash-looping
-process therefore got a full budget on each attempt.
-
-That is the financial circuit breaker defeated by a restart loop, and this
-codebase watched the runner restart-loop twice in one afternoon.
-"""
 
 from __future__ import annotations
 

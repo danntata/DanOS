@@ -722,3 +722,33 @@ class TestTheDebateIsKept:
         result = await pipeline.tick(now=OPEN)
 
         assert result.consensus > 0
+
+
+class TestEveryModuleAtLeastIMPORTS:
+    """A syntax error in projections.py passed mypy, ruff and 887 tests.
+
+    Nothing imports it except `__main__`, which the suite never loads - so the
+    only thing that ever executed it was the container, at startup, in
+    production. The module that persists the token ledger and the debate
+    transcripts was the one with no import coverage at all.
+
+    This is the cheapest possible test and it would have caught it.
+    """
+
+    @pytest.mark.parametrize(
+        "module",
+        [
+            "danos_runner.__main__",
+            "danos_runner.cli",
+            "danos_runner.control",
+            "danos_runner.forecast_client",
+            "danos_runner.pipeline",
+            "danos_runner.projections",
+            "danos_runner.scheduler",
+            "danos_runner.trace_cli",
+        ],
+    )
+    def test_it_imports(self, module: str) -> None:
+        from importlib import import_module
+
+        assert import_module(module)
