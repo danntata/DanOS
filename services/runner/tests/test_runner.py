@@ -24,7 +24,9 @@ from danos_contracts.events import (
     ConsensusScore,
     DebateVerdict,
     KronosForecast,
+    MarketContext,
     MarketSnapshot,
+    NewsItem,
 )
 from danos_data.ports import FakeBus, FakeStore
 from danos_data.providers import Candle, FakeProvider
@@ -790,3 +792,103 @@ class TestTheVenueIsNotAGuess:
         monkeypatch.setenv("DANOS_UNIVERSE", "XAUUSD:5m")
         monkeypatch.setenv("DANOS_VENUE", "")
         assert _universe("mt5")[0].venue == "mt5"
+
+
+class TestTheContextIsFetchedPerTick:
+    """The council's second epistemology. Without it a contrary stance is a
+    model arguing with arithmetic, and consensus.classify refuses to call that
+    a divergence."""
+
+    async def test_a_context_is_requested_for_every_forecast_symbol(
+        self, tmp_path: Path
+    ) -> None:
+        asked: list[str] = []
+
+        class Source:
+            async def context(self, symbol: str) -> MarketContext:
+                asked.append(symbol)
+                return MarketContext(symbol=symbol, fetched_at=OPEN, source="test")
+
+        pipeline, _, _, _ = await build(tmp_path, symbols=("XAUUSD", "EURUSD"))
+        pipeline._context_source = Source()  # noqa: SLF001
+        await pipeline.tick(now=OPEN)
+
+        assert sorted(asked) == ["EURUSD", "XAUUSD"]
+
+    async def test_a_context_failure_does_not_end_the_tick(self, tmp_path: Path) -> None:
+        """A news outage leaves the quantitative half untouched. The desk keeps
+        trading on bars; it just loses the ability to veto."""
+        class Broken:
+            async def context(self, symbol: str) -> MarketContext:
+                msg = "openbb is down"
+                raise RuntimeError(msg)
+
+        pipeline, _, _, _ = await build(tmp_path)
+        pipeline._context_source = Broken()  # noqa: SLF001
+        result = await pipeline.tick(now=OPEN)
+
+        assert result.consensus > 0
+        assert any("cannot veto on divergence" in n for n in result.notes)
+
+    async def test_the_failure_is_NAMED_not_silent(self, tmp_path: Path) -> None:
+        """A quieter-than-usual day and a day the council was blind look the
+        same on a dashboard. The note is the difference."""
+        class Broken:
+            async def context(self, symbol: str) -> MarketContext:
+                raise RuntimeError("boom")
+
+        pipeline, _, _, _ = await build(tmp_path)
+        pipeline._context_source = Broken()  # noqa: SLF001
+        result = await pipeline.tick(now=OPEN)
+
+        assert any("no market context" in n for n in result.notes)
+
+    async def test_no_source_configured_is_simply_no_context(
+        self, tmp_path: Path
+    ) -> None:
+        """The replay harness and the tests have none, and that must not be an
+        error - only a lost veto."""
+        pipeline, _, _, _ = await build(tmp_path)
+        assert pipeline._context_source is None  # noqa: SLF001
+        assert (await pipeline.tick(now=OPEN)).consensus > 0
+
+    async def test_the_context_actually_REACHES_THE_COUNCIL(
+        self, tmp_path: Path
+    ) -> None:
+        """Fetching context and not passing it on is the ORIGINAL BUG in a new
+        place: the request would carry None, the verdict would report no
+        independent basis, and every divergence would silently degrade to
+        PARTIAL while a news feed sat there working.
+
+        Asserted on what the COUNCIL saw, not on what the pipeline fetched.
+        """
+        seen: list[object] = []
+
+        class Source:
+            async def context(self, symbol: str) -> MarketContext:
+                return MarketContext(
+                    symbol=symbol,
+                    fetched_at=OPEN,
+                    headlines=[
+                        NewsItem(
+                            published_at=OPEN, title="Dollar firms", source="wire"
+                        )
+                    ],
+                    source="test",
+                )
+
+        class WatchingCouncil:
+            async def deliberate(self, request: object) -> object:
+                seen.append(request)
+                from danos_decision import FakeCouncil
+
+                return await FakeCouncil().deliberate(request)  # type: ignore[arg-type]
+
+        pipeline, _, _, _ = await build(tmp_path)
+        pipeline._context_source = Source()  # noqa: SLF001
+        pipeline._council = WatchingCouncil()  # type: ignore[assignment]  # noqa: SLF001
+        await pipeline.tick(now=OPEN)
+
+        assert seen, "the council was never asked"
+        assert all(r.context is not None for r in seen)  # type: ignore[attr-defined]
+        assert all(r.has_independent_basis for r in seen)  # type: ignore[attr-defined]

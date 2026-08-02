@@ -50,7 +50,12 @@ from decimal import Decimal
 from typing import Any
 
 from danos_contracts import ConsensusOutcome, Envelope
-from danos_contracts.events import ConsensusScore, DebateVerdict, KronosForecast
+from danos_contracts.events import (
+    ConsensusScore,
+    DebateVerdict,
+    KronosForecast,
+    MarketContext,
+)
 from danos_data.ports import SnapshotBus
 from danos_data.providers import ProviderError, infer_asset_class
 from danos_data.service import DataService
@@ -118,6 +123,7 @@ class Pipeline:
         config: PipelineConfig,
         bus: SnapshotBus,
         debates: Any = None,
+        context_source: Any = None,
     ) -> None:
         self._data = data
         self._forecaster = forecaster
@@ -136,6 +142,11 @@ class Pipeline:
         # RUNNER always supplies one - a debate that is not written is a trace
         # screen that cannot explain the decision.
         self._debates = debates
+        # The council's SECOND epistemology. Optional here because the replay
+        # harness and the tests have none - and when it is absent the desk
+        # still trades on bars, it just cannot veto on a divergence it has no
+        # basis for. See consensus.classify.
+        self._context_source = context_source
 
     async def tick(self, now: datetime | None = None) -> TickResult:
         ts = now or datetime.now(UTC)
@@ -210,12 +221,14 @@ class Pipeline:
             return result
 
         # ── 3. decision ──────────────────────────────────────────────────────
+        contexts = await self._contexts([f.symbol for f in forecasts], result)
         decision = await run_cycle(
             forecasts,
             policy=self._config.ranking,
             governor=self._governor,
             council=self._council,
             max_dispersion=self._config.max_dispersion,
+            contexts=contexts,
         )
         result.consensus = len(decision.scores)
         result.notes.extend(decision.notes)
@@ -239,6 +252,35 @@ class Pipeline:
             )
 
         return result
+
+    async def _contexts(
+        self, symbols: Sequence[str], result: TickResult
+    ) -> dict[str, MarketContext]:
+        """News and macro per symbol, or nothing.
+
+        FETCHED PER TICK, NOT CACHED. A headline that mattered an hour ago is
+        the thing a council most confidently misreads, and the whole point of
+        the context is that it is a view of NOW that Kronos does not have.
+
+        A failure here degrades the tick, it does not end it: the quantitative
+        half is untouched, so the desk keeps trading on bars. What it loses is
+        the ability to veto on divergence, and the note says so rather than
+        leaving an operator to infer it from a quieter-than-usual day.
+        """
+        if self._context_source is None:
+            return {}
+
+        out: dict[str, MarketContext] = {}
+        for symbol in symbols:
+            try:
+                out[symbol] = await self._context_source.context(symbol)
+            except Exception as exc:  # noqa: BLE001 - a news outage is not a dead tick
+                result.notes.append(
+                    f"{symbol}: no market context ({type(exc).__name__}); the council "
+                    f"cannot veto on divergence this cycle"
+                )
+                log.warning("context unavailable for %s: %s", symbol, type(exc).__name__)
+        return out
 
     async def _publish_verdicts(
         self, verdicts: dict[str, DebateVerdict], trace_by_symbol: dict[str, str]

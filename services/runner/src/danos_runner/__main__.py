@@ -293,9 +293,31 @@ async def main() -> int:
             f"Refusing to start with a budget that may already be spent."
         ) from exc
 
+    # THE COUNCIL'S SECOND EPISTEMOLOGY. Opt out explicitly with
+    # DANOS_CONTEXT=none - and when you do, the desk keeps trading on bars but
+    # can no longer veto on a divergence, because a council that sees only
+    # Kronos's own numbers has no independent basis for one.
+    from danos_data.providers import NoContextSource, OpenBBContextSource
+
+    context_kind = os.environ.get("DANOS_CONTEXT", "openbb").strip().lower()
+    if context_kind == "none":
+        log.warning(
+            "DANOS_CONTEXT=none - the council will see only Kronos output and "
+            "CANNOT veto on divergence. Vetoes degrade to PARTIAL."
+        )
+        context_source: object = NoContextSource()
+    elif context_kind == "openbb":
+        context_source = OpenBBContextSource(
+            os.environ.get("DANOS_OPENBB_URL", "http://openbb:6900")
+        )
+        log.info("market context: openbb")
+    else:
+        raise SystemExit(f"FATAL: unknown DANOS_CONTEXT={context_kind!r}; use openbb or none")
+
     pipeline = Pipeline(
         data=data,
         bus=bus,
+        context_source=context_source,
         debates=PostgresDebateStore(store.pool),
         forecaster=HttpForecastClient(forecast_url),
         desk=desk,

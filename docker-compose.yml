@@ -191,6 +191,10 @@ services:
       DANOS_KILL_FILE: /data/runtime/KILL
       DANOS_BROKER: ${DANOS_BROKER:-replay}
       DANOS_PROVIDER: ${DANOS_PROVIDER:-mt5}
+      # News and macro for the council. `none` is a deliberate opt-out that
+      # costs the divergence veto - not a fallback.
+      DANOS_CONTEXT: ${DANOS_CONTEXT:-openbb}
+      DANOS_OPENBB_URL: ${DANOS_OPENBB_URL:-http://openbb:6900}
       DANOS_MT5_URL: ${DANOS_MT5_URL:-http://mt5-bridge:8084}
     volumes:
       - ${DANOS_MASTER_KEY_PATH:-./secrets/master.key}:/run/secrets/master.key:ro
@@ -200,6 +204,9 @@ services:
       timescale: { condition: service_healthy }
       redis: { condition: service_healthy }
       forecast: { condition: service_healthy }
+      # NOT service_healthy. A news outage must not stop the desk trading on
+      # bars - it only costs the divergence veto, and the tick says so.
+      openbb: { condition: service_started }
     # Reaches the macOS smoke rig at host.docker.internal. Docker Desktop
     # provides it already; declared so the SAME compose file works on the Linux
     # VPS, where the bridge is a container and this simply goes unused. Only
@@ -248,6 +255,38 @@ services:
     deploy:
       resources:
         limits: { memory: 192M }
+
+  openbb:
+    <<: [*restart, *logging]
+    # The data fabric, and the council's SECOND epistemology. Without it the
+    # narrative half of the divergence rule sees only Kronos's own numbers,
+    # and consensus.classify refuses to veto on that.
+    profiles: [full]
+    build:
+      context: .
+      dockerfile: services/openbb/Dockerfile
+    environment:
+      # OpenBB reads provider credentials from its own env. Supplied from the
+      # vault-generated runtime env, never from this file.
+      OPENBB_API_AUTH: "false"
+    # PORT DELIBERATELY NOT PUBLISHED. The data service reaches it as
+    # http://openbb:6900 on the compose network. It is an AGPL component that
+    # talks to the public internet; there is no reason for it to be reachable
+    # from the host, and an unpublished port has no ACL to misconfigure.
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:6900/').status < 500 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    read_only: true
+    tmpfs: [/tmp, /home/openbb/.openbb_platform]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    deploy:
+      resources:
+        limits: { memory: 1G }
 
   ollama:
     <<: *logging
