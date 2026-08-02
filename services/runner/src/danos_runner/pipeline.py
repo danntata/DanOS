@@ -47,9 +47,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
 from danos_contracts import ConsensusOutcome, Envelope
-from danos_contracts.events import ConsensusScore, KronosForecast
+from danos_contracts.events import ConsensusScore, DebateVerdict, KronosForecast
 from danos_data.ports import SnapshotBus
 from danos_data.providers import ProviderError, infer_asset_class
 from danos_data.service import DataService
@@ -116,6 +117,7 @@ class Pipeline:
         council: Council | None,
         config: PipelineConfig,
         bus: SnapshotBus,
+        debates: Any = None,
     ) -> None:
         self._data = data
         self._forecaster = forecaster
@@ -130,6 +132,10 @@ class Pipeline:
         # The decision stage publishes its own event. Not optional: see
         # _publish_scores for what its absence cost.
         self._bus = bus
+        # Optional: the replay harness and the tests have no database. The
+        # RUNNER always supplies one - a debate that is not written is a trace
+        # screen that cannot explain the decision.
+        self._debates = debates
 
     async def tick(self, now: datetime | None = None) -> TickResult:
         ts = now or datetime.now(UTC)
@@ -213,6 +219,9 @@ class Pipeline:
         )
         result.consensus = len(decision.scores)
         result.notes.extend(decision.notes)
+        # The debate BEFORE the decision it produced, so a trace reads in the
+        # order things happened.
+        await self._publish_verdicts(decision.verdicts, trace_by_symbol)
         await self._publish_scores(decision.scores, trace_by_symbol)
 
         # ── 4. desk ──────────────────────────────────────────────────────────
@@ -230,6 +239,50 @@ class Pipeline:
             )
 
         return result
+
+    async def _publish_verdicts(
+        self, verdicts: dict[str, DebateVerdict], trace_by_symbol: dict[str, str]
+    ) -> None:
+        """Record what the council actually argued.
+
+        The verdict carries the per-agent votes and the council's reasoning,
+        and it was built on every debate and dropped one line later -
+        `consensus.build()` consumed it and nothing else ever saw it. The
+        `debates` table has had readers since migration 001 and no writer.
+
+        What that cost: the trace screen cannot show a debate stage, the
+        council MCP surface returns "no transcript" for every id, and the one
+        artefact explaining WHY a decision went the way it did existed for a
+        microsecond and was discarded. The forecast and the consensus were both
+        recorded; the argument between them was not.
+        """
+        for symbol, verdict in verdicts.items():
+            trace = trace_by_symbol.get(symbol)
+            if trace is None:  # pragma: no cover - a verdict implies a forecast
+                continue
+            await self._bus.publish(
+                DebateVerdict.EVENT,
+                Envelope.wrap(verdict, trace_id=trace, producer=PRODUCER),
+            )
+            if self._debates is None:
+                continue
+            try:
+                await self._debates.record(
+                    trace_id=trace,
+                    symbol=symbol,
+                    transcript={
+                        "agent_votes": verdict.agent_votes,
+                        "reasoning": verdict.transcript_ref,
+                        "model": verdict.model,
+                        "tokens_in": verdict.tokens_in,
+                        "tokens_out": verdict.tokens_out,
+                    },
+                    verdict=verdict.stance.value if verdict.stance else None,
+                    confidence=verdict.confidence,
+                    cost_usd=verdict.cost_usd_actual,
+                )
+            except Exception:  # noqa: BLE001 - never break a tick over a record
+                log.exception("failed to record the debate for %s (%s)", symbol, trace)
 
     async def _publish_scores(
         self, scores: Sequence[ConsensusScore], trace_by_symbol: dict[str, str]

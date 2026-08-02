@@ -48,8 +48,8 @@ from danos_desk import (
 from danos_runner.control import ControlLoop, PostgresControl
 from danos_runner.forecast_client import HttpForecastClient
 from danos_runner.pipeline import Pipeline, PipelineConfig
+from danos_runner.projections import PostgresDebateStore, PostgresSpendStore
 from danos_runner.scheduler import Scheduler
-from danos_runner.spend_store import PostgresSpendStore
 
 log = logging.getLogger("danos.runner")
 
@@ -287,6 +287,7 @@ async def main() -> int:
     pipeline = Pipeline(
         data=data,
         bus=bus,
+        debates=PostgresDebateStore(store.pool),
         forecaster=HttpForecastClient(forecast_url),
         desk=desk,
         broker=broker,

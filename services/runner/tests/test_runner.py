@@ -20,7 +20,12 @@ from danos_contracts import (
     Mandate,
     SymbolRule,
 )
-from danos_contracts.events import ConsensusScore, KronosForecast, MarketSnapshot
+from danos_contracts.events import (
+    ConsensusScore,
+    DebateVerdict,
+    KronosForecast,
+    MarketSnapshot,
+)
 from danos_data.ports import FakeBus, FakeStore
 from danos_data.providers import Candle, FakeProvider
 from danos_data.service import DataService, SymbolSpec
@@ -645,3 +650,75 @@ class TestOneDecisionHasOneTrace:
         await pipeline.tick(now=OPEN)
 
         assert len(set(fc.traces.values())) == len(fc.traces) >= 2
+
+
+class TestTheDebateIsKept:
+    """The verdict carries the per-agent votes and the council's reasoning. It
+    was built on every debate and dropped one line later - consensus.build()
+    consumed it and nothing else ever saw it.
+
+    `debates` has had readers since migration 001 and no writer, so the trace
+    screen has no debate stage and the council MCP surface returns "no
+    transcript" for every id. The forecast was recorded and the consensus was
+    recorded; the argument between them was not.
+    """
+
+    async def test_a_verdict_is_published(self, tmp_path: Path) -> None:
+        pipeline, bus, _, _ = await build(tmp_path)
+        await pipeline.tick(now=OPEN)
+
+        published = [e for s, e in bus.published if s == DebateVerdict.EVENT]
+        assert published, "the council debated and nothing recorded it"
+
+    async def test_it_shares_the_decisions_trace(self, tmp_path: Path) -> None:
+        """A transcript on its own trace is a transcript you cannot reach from
+        the decision it explains."""
+        pipeline, bus, _, _ = await build(tmp_path)
+        await pipeline.tick(now=OPEN)
+
+        by_stream: dict[str, dict[str, str]] = {}
+        for stream, env in bus.published:
+            symbol = getattr(env.payload, "symbol", None)
+            if symbol:
+                by_stream.setdefault(stream, {})[symbol] = env.trace_id
+
+        for symbol, trace in by_stream[DebateVerdict.EVENT].items():
+            assert trace == by_stream[ConsensusScore.EVENT][symbol]
+
+    async def test_the_per_agent_votes_survive(self, tmp_path: Path) -> None:
+        """This is what the screen renders: agent name -> its stance."""
+        pipeline, bus, _, _ = await build(tmp_path)
+        await pipeline.tick(now=OPEN)
+
+        verdicts = [e.payload for s, e in bus.published if s == DebateVerdict.EVENT]
+        assert verdicts
+        assert isinstance(verdicts[0].agent_votes, dict)
+
+    async def test_the_debate_row_is_written(self, tmp_path: Path) -> None:
+        recorded: list[dict[str, object]] = []
+
+        class Recorder:
+            async def record(self, **kw: object) -> None:
+                recorded.append(kw)
+
+        pipeline, _, _, _ = await build(tmp_path)
+        pipeline._debates = Recorder()  # noqa: SLF001
+        await pipeline.tick(now=OPEN)
+
+        assert recorded
+        assert "transcript" in recorded[0]
+        assert recorded[0]["trace_id"]
+
+    async def test_a_failed_record_does_not_break_the_tick(self, tmp_path: Path) -> None:
+        """Bookkeeping must never turn a completed debate into an exception on
+        the trading path."""
+        class Broken:
+            async def record(self, **kw: object) -> None:
+                msg = "database is down"
+                raise RuntimeError(msg)
+
+        pipeline, _, _, _ = await build(tmp_path)
+        pipeline._debates = Broken()  # noqa: SLF001
+        result = await pipeline.tick(now=OPEN)
+
+        assert result.consensus > 0

@@ -91,6 +91,18 @@ class CycleResult:
     council_failures: int
     notes: list[str] = field(default_factory=list)
 
+    # symbol -> the verdict that produced its score, when one did.
+    #
+    # CARRIED OUT, not just counted. The verdict holds the per-agent votes and
+    # the council's reasoning, and it was being built on every debate and
+    # dropped one line later - consensus.build() consumed it and nothing else
+    # ever saw it. `debates` had readers and no writer for the same reason.
+    #
+    # Absent for a candidate means no debate produced a verdict: kronos-only,
+    # the governor denied it, or the council failed. Those are three different
+    # things and `debates_denied` / `council_failures` keep them apart.
+    verdicts: dict[str, DebateVerdict] = field(default_factory=dict)
+
     @property
     def degraded(self) -> bool:
         """True when at least one candidate reached the desk without a narrative
@@ -146,6 +158,7 @@ async def run_cycle(
     candidates = rank(forecasts, policy, affordable_debates=affordable)
 
     scores: list[ConsensusScore] = []
+    verdicts: dict[str, DebateVerdict] = {}
     debates_run = 0
     debates_denied = 0
     council_failures = 0
@@ -169,10 +182,13 @@ async def run_cycle(
                 case DebateOutcome.FAILED:
                     council_failures += 1
 
+        if verdict is not None:
+            verdicts[candidate.forecast.symbol] = verdict
         scores.append(consensus.build(candidate.forecast, verdict, max_dispersion=max_dispersion))
 
     return CycleResult(
         scores=scores,
+        verdicts=verdicts,
         budget=_budget_event(governor),
         debates_run=debates_run,
         debates_denied=debates_denied,
