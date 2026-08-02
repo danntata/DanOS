@@ -752,3 +752,41 @@ class TestEveryModuleAtLeastIMPORTS:
         from importlib import import_module
 
         assert import_module(module)
+
+
+class TestTheVenueIsNotAGuess:
+    """`venue` was hardcoded to "openbb" and stayed there after the feed moved
+    to MT5, so every stored snapshot claimed a venue its bars had not come
+    from - visible on the trace screen as `VENUE openbb` beside MT5 prices.
+
+    A lie written into an append-only table, and exactly the metadata nobody
+    checks until they are reconciling a bad fill.
+    """
+
+    def test_it_follows_the_provider(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from danos_runner.__main__ import _universe
+
+        monkeypatch.setenv("DANOS_UNIVERSE", "XAUUSD:5m")
+        monkeypatch.delenv("DANOS_VENUE", raising=False)
+        assert _universe("mt5")[0].venue == "mt5"
+        assert _universe("openbb")[0].venue == "openbb"
+
+    def test_an_explicit_override_still_wins(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A broker whose bars come from one desk and execute on another is a
+        real arrangement; the operator can still say so."""
+        from danos_runner.__main__ import _universe
+
+        monkeypatch.setenv("DANOS_UNIVERSE", "XAUUSD:5m")
+        monkeypatch.setenv("DANOS_VENUE", "ICMarketsSC-Demo")
+        assert _universe("mt5")[0].venue == "ICMarketsSC-Demo"
+
+    def test_a_blank_override_does_not_erase_the_venue(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unset compose variable arrives as "". A snapshot with no venue at
+        all is worse than one with a wrong guess."""
+        from danos_runner.__main__ import _universe
+
+        monkeypatch.setenv("DANOS_UNIVERSE", "XAUUSD:5m")
+        monkeypatch.setenv("DANOS_VENUE", "")
+        assert _universe("mt5")[0].venue == "mt5"

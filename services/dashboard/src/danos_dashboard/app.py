@@ -33,6 +33,8 @@ from danos_dashboard.desk_page import render_desk_page
 from danos_dashboard.page import render_page
 from danos_dashboard.readmodel import DashboardSource, DeskDetail, Snapshot
 from danos_dashboard.sources import FakeSource, TimescaleSource
+from danos_dashboard.timeline import build_timeline
+from danos_dashboard.trace_page import render_trace_page
 
 log = logging.getLogger("danos.dashboard")
 
@@ -215,6 +217,17 @@ def create_app(source: DashboardSource | None = None) -> FastAPI:
             console["server"] = await _compose(ReadOnlyDb(dsn))
         return console["server"]
 
+    @app.get("/trace", response_class=HTMLResponse)
+    @app.get("/trace/{trace_id}", response_class=HTMLResponse)
+    async def trace_page(trace_id: str = "") -> HTMLResponse:
+        """The forensic screen. DESIGN.md §4.
+
+        Deep-linkable at /trace/<id> because that is what a runbook pastes and
+        what an incident note keeps. The page reads the id off the path itself,
+        so the same URL works from a link, a paste or the back button.
+        """
+        return HTMLResponse(render_trace_page())
+
     @app.get("/console", response_class=HTMLResponse)
     async def console_page() -> HTMLResponse:
         return HTMLResponse(render_console_page())
@@ -290,7 +303,19 @@ def create_app(source: DashboardSource | None = None) -> FastAPI:
         events = await _source().trace(trace_id)
         if not events:
             raise HTTPException(status_code=404, detail=f"no events for trace {trace_id}")
-        return JSONResponse(_jsonable(events))
+        # The chain analysis travels WITH the events. Deciding whether a trace
+        # ended or merely stopped is a judgement about the system, not a
+        # presentation detail, and the browser is the one place it cannot be
+        # tested.
+        timeline = build_timeline(_jsonable(events))
+        return JSONResponse(
+            {
+                "events": timeline.events,
+                "missing": timeline.missing,
+                "terminated_by": timeline.terminated_by,
+                "complete": timeline.complete,
+            }
+        )
 
     @app.get("/health")
     async def health() -> dict[str, Any]:

@@ -62,15 +62,21 @@ def _require(name: str) -> str:
     return value
 
 
-def _universe() -> list[SymbolSpec]:
+def _universe(provider: str) -> list[SymbolSpec]:
     """DANOS_UNIVERSE=XAUUSD:5m,EURUSD:5m
 
     An empty universe is refused rather than defaulted. A runner that ticks
     forever over zero symbols reports perfect health and does nothing, which is
     the most expensive kind of quiet.
+
+    THE VENUE COMES FROM THE PROVIDER, not from a default. It was hardcoded to
+    "openbb" and stayed there after the feed moved to MT5, so every stored
+    snapshot claimed a venue its bars had not come from - a lie written into
+    the permanent record, visible on the trace screen, and exactly the kind of
+    metadata nobody checks until they are reconciling a bad fill.
     """
     raw = _require("DANOS_UNIVERSE")
-    venue = os.environ.get("DANOS_VENUE", "openbb")
+    venue = os.environ.get("DANOS_VENUE", "") or provider
     specs: list[SymbolSpec] = []
     for entry in raw.split(","):
         entry = entry.strip()
@@ -158,7 +164,12 @@ async def main() -> int:
     dsn = _require("DANOS_DB_URL")
     redis_url = os.environ.get("DANOS_REDIS_URL", "redis://redis:6379/0")
     forecast_url = os.environ.get("DANOS_FORECAST_URL", "http://forecast:8083")
-    universe = _universe()
+    # Read the provider FIRST: the universe records which venue its bars came
+    # from, and it cannot be told after the fact.
+    source = os.environ.get("DANOS_PROVIDER", "mt5").strip().lower()
+    if os.environ.get("DANOS_USE_FAKE_PROVIDER") == "1":
+        source = "fake"
+    universe = _universe(source)
 
     store = TimescaleStore(dsn)
     await store.connect()
@@ -192,9 +203,7 @@ async def main() -> int:
     # NO FALLBACK. A misconfigured provider raises rather than dropping to
     # synthetic bars - a runner that silently trades a sine wave reports
     # healthy the whole way.
-    source = os.environ.get("DANOS_PROVIDER", "mt5").strip().lower()
-
-    if os.environ.get("DANOS_USE_FAKE_PROVIDER") == "1" or source == "fake":
+    if source == "fake":
         log.warning("SYNTHETIC BARS, not market data - nothing here is tradeable")
         provider: object = FakeProvider()
     elif source == "mt5":

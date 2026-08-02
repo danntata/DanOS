@@ -160,7 +160,8 @@ _PAGE = """<!doctype html>
       <nav>
         <a href="/">Mission Control</a> &nbsp;·&nbsp;
         <a href="/desk">Desk</a> &nbsp;·&nbsp;
-        <a href="/console" aria-current="page">Consoles</a>
+        <a href="/console" aria-current="page">Consoles</a> &nbsp;·&nbsp;
+        <a href="/trace">Trace</a>
       </nav>
       <span class="stamp" id="stamp">loading…</span>
     </div>

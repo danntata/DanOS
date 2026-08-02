@@ -263,6 +263,8 @@ _PAGE = """<!doctype html>
         <a href="/desk">Desk</a>
         &nbsp;·&nbsp;
         <a href="/console">Consoles</a>
+        &nbsp;·&nbsp;
+        <a href="/trace">Trace</a>
       </nav>
       <div class="stamp" id="stamp">connecting…</div>
     </div>

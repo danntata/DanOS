@@ -216,7 +216,13 @@ class TestTracing:
         ]
         res = await get(src, "/api/trace/trace-abc-123")
         assert res.status_code == 200
-        assert len(res.json()) == 1
+        body = res.json()
+        assert len(body["events"]) == 1
+        # The chain analysis travels with the events, so `danos trace`, this
+        # screen and any later reader all get the same judgement about whether
+        # the trace ended or merely stopped.
+        assert "missing" in body
+        assert body["complete"] is False
 
     async def test_an_unknown_trace_is_a_404_not_an_empty_success(self) -> None:
         """An empty 200 renders as 'this decision had no steps', which is a
@@ -365,3 +371,57 @@ class TestTheResultUnwrapper:
                 assert tool.input_schema is not None
                 assert tool.annotations is not None
                 assert isinstance(tool.name, str)
+
+
+class TestTheTraceScreen:
+    """DESIGN.md §4: the forensic screen. Density beats beauty, and the
+    missing stages are usually why it was opened."""
+
+    async def test_it_needs_a_session(self) -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app(FakeSource())), base_url="http://ui"
+        ) as anon:
+            assert (await anon.get("/trace/abc")).status_code == 401
+
+    async def test_it_deep_links(self) -> None:
+        """/trace/<id> is what a runbook pastes and an incident note keeps.
+        Both the bare page and the deep link must serve."""
+        assert (await get(None, "/trace")).status_code == 200
+        assert (await get(None, "/trace/01KYZK0WF34FB0")).status_code == 200
+
+    async def test_it_stays_GET_only(self) -> None:
+        app = create_app(FakeSource())
+        for route in app.routes:
+            if "/trace" in getattr(route, "path", ""):
+                methods: set[str] = getattr(route, "methods", set()) or set()
+                assert methods <= {"GET", "HEAD"}
+
+    def test_the_page_renders_the_SERVERS_gaps(self) -> None:
+        """The page no longer decides which stages are missing - it draws what
+        the API computed. A mutation that stopped drawing gaps entirely passed
+        the suite while this was client-side JS asserting on template strings.
+        """
+        from danos_dashboard.trace_page import render_trace_page
+
+        page = render_trace_page()
+        assert "payload.missing" in page
+        assert "not recorded" in page
+
+    def test_the_debate_stage_is_rendered(self) -> None:
+        """The stage that explains WHY. It could not exist until the verdict
+        was persisted; a trace screen without it is a timeline of what
+        happened with the reasoning removed."""
+        from danos_dashboard.trace_page import render_trace_page
+
+        page = render_trace_page()
+        assert "debate.verdict.v1" in page
+        assert "agent_votes" in page
+
+    def test_the_fan_is_labelled_as_a_BAND_not_as_paths(self) -> None:
+        """DESIGN.md says 'sampled-path fan' and the individual paths are not
+        in the event - only the reduced percentiles. Drawing five invented
+        lines through them would look like the sample and be a fabrication."""
+        from danos_dashboard.trace_page import render_trace_page
+
+        page = render_trace_page()
+        assert "not the paths themselves" in page
