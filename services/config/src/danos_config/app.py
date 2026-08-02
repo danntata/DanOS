@@ -42,6 +42,7 @@ from danos_config.registry import (
     KeyGroup,
     blocking_services,
     env_var_name,
+    keys_for_container,
     registry_fingerprint,
     secret_names,
     spec,
@@ -386,6 +387,48 @@ def create_app(store_dir: Path = STORE_DIR, control: Any = None) -> FastAPI:
         tmp.replace(path)
 
         return {"written": str(path), "keys": len(lines), "mode": "0600"}
+
+    @app.post("/env/generate/{service}")
+    def generate_container_env(service: str, state: StateDep) -> dict[str, Any]:
+        """A NARROW env file for one third-party container.
+
+        Written under the UPSTREAM's own variable names - OpenBB wants
+        FMP_API_KEY, not DANOS_OPENBB_NEWS_API_KEY - and containing only the
+        keys that name this service as their consumer.
+
+        The alternative is `env_file` on the whole runtime env, which hands the
+        most internet-exposed process in the compose file every secret DanOS
+        holds. A container gets what it needs and nothing else, for the same
+        reason the MCP role has SELECT on nine tables rather than all of them.
+        """
+        import os
+
+        specs = keys_for_container(service)
+        if not specs:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"no registry key names {service!r} as its consumer. This is "
+                    f"not an empty file - nothing asked for one."
+                ),
+            )
+
+        path = RUNTIME_ENV.parent / f"{service}.env"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            f"{s.env_alias or env_var_name(s.name)}={value}"
+            for s in specs
+            if (value := state.store.get(s.name)) is not None
+        ]
+        body = "\n".join(lines) + "\n"
+
+        tmp = path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(body)
+        tmp.replace(path)
+
+        return {"written": str(path), "service": service, "keys": len(lines)}
 
     return app
 

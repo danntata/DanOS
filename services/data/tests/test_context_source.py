@@ -164,3 +164,34 @@ class TestOptingOutIsExplicit:
         ctx = await NoContextSource().context("XAUUSD")
         assert ctx.is_empty is True
         assert ctx.source == "none"
+
+
+class TestTheProviderParameterIsSent:
+    """`provider` is REQUIRED by the OpenBB news API. Omitting it returns 422,
+    which this class reports as "no context" - so a missing query parameter
+    looked exactly like a quiet news day, right down to correctly disabling the
+    divergence veto for a reason that had nothing to do with the news."""
+
+    async def test_it_is_always_present(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: list[httpx.URL] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.url)
+            return httpx.Response(200, json={"results": [ARTICLE]})
+
+        _install(monkeypatch, handler)
+        await OpenBBContextSource("http://openbb:6900").context("XAUUSD")
+        assert seen[0].params["provider"] == "fmp"
+
+    async def test_it_is_configurable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Every world-news provider needs a key; which one is the operator's
+        choice, not ours."""
+        seen: list[httpx.URL] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.url)
+            return httpx.Response(200, json={"results": []})
+
+        _install(monkeypatch, handler)
+        await OpenBBContextSource("http://openbb:6900", provider="tiingo").context("EURUSD")
+        assert seen[0].params["provider"] == "tiingo"

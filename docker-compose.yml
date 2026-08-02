@@ -266,9 +266,19 @@ services:
       context: .
       dockerfile: services/openbb/Dockerfile
     environment:
-      # OpenBB reads provider credentials from its own env. Supplied from the
-      # vault-generated runtime env, never from this file.
       OPENBB_API_AUTH: "false"
+    # A NARROW env file, written by the vault under OpenBB's OWN variable
+    # names, containing only the keys that name `openbb` as their consumer.
+    # Regenerate with:  POST /env/generate/openbb
+    #
+    # NOT the whole runtime env: this container talks to the public internet on
+    # every request, and it has no business holding the broker password. The
+    # file may not exist yet, hence `required: false` - a missing news key
+    # means an empty context, which correctly disables the divergence veto
+    # rather than stopping the desk.
+    env_file:
+      - path: ./data/runtime/openbb.env
+        required: false
     # PORT DELIBERATELY NOT PUBLISHED. The data service reaches it as
     # http://openbb:6900 on the compose network. It is an AGPL component that
     # talks to the public internet; there is no reason for it to be reachable

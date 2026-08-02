@@ -16,15 +16,27 @@ ENV PYTHONUNBUFFERED=1 \
 
 # A NAMED PROVIDER SET, NOT `openbb[all]`.
 #
-# The `openbb` META-PACKAGE is not installed at all, and that is the point.
-# It hard-depends on openbb-cftc, which makes a BLOCKING NETWORK CALL IN ITS
-# ROUTER LIFESPAN to build a choice list. That endpoint answers 403, so the
-# entire API failed to start: one third party having a bad day took the whole
-# data fabric down with it. Narrowing extras could not avoid it - cftc is a
-# requirement of `openbb` itself, not an extra - so the meta-package goes.
+# INSTALL THE META-PACKAGE, THEN REMOVE ONE EXTENSION, THEN REBUILD.
 #
-# openbb-core builds its router from whichever provider extensions are
-# installed, so naming them IS the configuration.
+# Three things had to be learned the hard way here, and all three are load
+# bearing:
+#
+#   openbb-cftc makes a BLOCKING NETWORK CALL IN ITS ROUTER LIFESPAN to build
+#   a choice list. That endpoint answers 403 with an HTML body, so application
+#   startup failed outright - one third party having a bad day took the entire
+#   data fabric down.
+#
+#   Narrowing the extras cannot avoid it: cftc is a hard requirement of
+#   `openbb` itself, not an `[all]` extra.
+#
+#   But dropping the meta-package and installing openbb-core plus named
+#   providers gave an API with ZERO ROUTES. openbb-core serves; the
+#   meta-package is what assembles the router. "Application startup complete"
+#   on an API that answers 404 to everything is the quietest possible failure.
+#
+# So: install openbb, uninstall the one extension that will not start, and
+# rebuild the static router registry so it is assembled WITHOUT it. pip will
+# warn that a dependency is missing. That warning is the point being recorded.
 #
 # So the set is named, and each name is here because something asks for it:
 #
@@ -40,11 +52,9 @@ ENV PYTHONUNBUFFERED=1 \
 # same layer so it is not in the shipped image.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential \
- && pip install --no-cache-dir uvicorn \
-      "openbb-core==1.6.13" \
-      "openbb-yfinance==1.6.3" \
-      "openbb-econdb==1.5.1" \
-      "openbb-fred==1.6.2" \
+ && pip install --no-cache-dir uvicorn "openbb==4.4.1" \
+ && pip uninstall -y openbb-cftc \
+ && python -c "import openbb; openbb.build()" \
  && apt-get purge -y --auto-remove build-essential \
  && rm -rf /var/lib/apt/lists/*
 
@@ -56,7 +66,15 @@ WORKDIR /home/openbb
 
 EXPOSE 6900
 
-# `openbb-api` is the FastAPI surface the PRD names. Bound to 0.0.0.0 INSIDE the
-# container only - the compose file does not publish the port, so it is
-# reachable on the compose network and nowhere else.
-CMD ["python", "-m", "openbb_core.api.rest_api"]
+# UVICORN EXPLICITLY, with the host and port named.
+#
+# `python -m openbb_core.api.rest_api` binds 127.0.0.1:8000 - it logged
+# "Application startup complete" and was unreachable from every other
+# container, because loopback inside a container is that container alone. The
+# healthcheck said "starting" and the data service saw connection refused.
+#
+# 0.0.0.0 is correct HERE and only because the port is NOT published: the
+# container is reachable on the compose network and nowhere else, which is
+# least privilege by topology rather than by an ACL someone has to maintain.
+CMD ["uvicorn", "openbb_core.api.rest_api:app", \
+     "--host", "0.0.0.0", "--port", "6900", "--no-access-log"]

@@ -281,8 +281,7 @@ class TestNoRevealByConstruction:
     def test_only_sanctioned_functions_read_secret_values(self) -> None:
         """`store.get()` is the only way to obtain a plaintext secret.
 
-        Exactly two callers are legitimate: rebuilding the redaction set, and
-        writing the runtime env file services read at boot. Any third caller is
+        Every caller is named below. Any unlisted one is
         a new path by which a secret can escape, so it fails here until it is
         deliberately added to this allowlist.
         """
@@ -323,6 +322,13 @@ class TestNoRevealByConstruction:
             "_reload_redaction",  # rebuilds the redaction set
             "generate_env",  # writes the 0600 runtime env services read at boot
             "set_key",  # untracks the previous value before replacing it
+            # Writes a NARROW 0600 env file for one third-party container,
+            # under that upstream's own variable names. Added deliberately:
+            # an engine in its own container reads neither our vault nor our
+            # naming, and the alternative - env_file on the whole runtime env -
+            # hands the most internet-exposed process in the compose file every
+            # secret DanOS holds.
+            "generate_container_env",
             "clear_key",  # untracks the value before deleting it
             "_revalidate_cohort",  # re-checks interdependent keys (MT5 triple)
         }
@@ -495,3 +501,45 @@ class TestAReadOnlyMountIsUsable:
 
         monkeypatch.setattr(os, "chmod", not_owner)
         SecretStore(store_dir, b"k" * 32)
+
+
+class TestAContainerGetsOnlyItsOwnKeys:
+    """An upstream engine in its own container reads neither our vault nor our
+    naming. The alternative to a narrow file - `env_file` on the whole runtime
+    env - hands the most internet-exposed process in the compose file every
+    secret DanOS holds.
+    """
+
+    def test_only_keys_naming_that_service_are_selected(self) -> None:
+        from danos_config.registry import REGISTRY, keys_for_container
+
+        openbb = keys_for_container("openbb")
+        assert openbb, "the openbb news key should name openbb as its consumer"
+        assert all(s.consumed_by == "openbb" for s in openbb)
+        assert len(openbb) < len(REGISTRY)
+
+    def test_broker_and_llm_secrets_are_NOT_given_to_openbb(self) -> None:
+        """The specific thing that must never happen."""
+        from danos_config.registry import keys_for_container
+
+        names = {s.name for s in keys_for_container("openbb")}
+        for forbidden in ("mt5_password", "mt5_bridge_token", "llm_api_key",
+                          "telegram_bot_token"):
+            assert forbidden not in names
+
+    def test_an_unknown_service_gets_NOTHING(self) -> None:
+        """Empty is the safe direction: a container that should have had a key
+        gets none and says so, rather than every container receiving every
+        secret because a list was easy to widen."""
+        from danos_config.registry import keys_for_container
+
+        assert keys_for_container("not-a-service") == []
+
+    def test_the_key_is_written_under_the_UPSTREAMS_name(self) -> None:
+        """OpenBB wants FMP_API_KEY. DANOS_OPENBB_NEWS_API_KEY means nothing to
+        it, and a file full of names it ignores looks identical to a missing
+        key - which in turn looks identical to a quiet news day."""
+        from danos_config.registry import keys_for_container
+
+        spec = keys_for_container("openbb")[0]
+        assert spec.env_alias == "FMP_API_KEY"

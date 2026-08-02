@@ -38,6 +38,16 @@ class KeySpec:
     required_by: tuple[str, ...]
     optional: bool = False
     secret: bool = True
+    # Which THIRD-PARTY container needs this, and under what name.
+    #
+    # Every DanOS service reads the vault directly, so it needs neither. An
+    # upstream engine in its own container reads neither our vault nor our
+    # naming: OpenBB wants FMP_API_KEY, not DANOS_OPENBB_NEWS_API_KEY. Naming
+    # the consumer here means `/env/generate/<service>` can write a file
+    # containing ONLY that container's keys - the alternative is handing the
+    # most internet-exposed process in the compose file every secret we own.
+    consumed_by: str | None = None
+    env_alias: str | None = None
     validator: ValidatorKind = ValidatorKind.NONE
     validate_url: str | None = None
     dormant_capability: str | None = field(
@@ -84,6 +94,23 @@ REGISTRY: tuple[KeySpec, ...] = (
         required_by=("desk", "mt5-bridge"),
         secret=False,
         validator=ValidatorKind.MT5_LOGIN,
+    ),
+    KeySpec(
+        name="openbb_news_api_key",
+        group=KeyGroup.DATA,
+        label="OpenBB news provider key (FMP)",
+        # WITHOUT THIS THE COUNCIL HAS NO SECOND EPISTEMOLOGY. Every world-news
+        # provider OpenBB ships - benzinga, fmp, intrinio, tiingo - requires a
+        # key, and only company news has a free option (yfinance) which does
+        # not cover FX or metals. No key means empty context, which means a
+        # contrary council stance sizes down instead of vetoing.
+        required_by=("decision",),
+        optional=True,
+        dormant_capability="divergence veto (the council debates with no news)",
+        help_url="https://site.financialmodelingprep.com/developer/docs",
+        validator=ValidatorKind.NONE,
+        consumed_by="openbb",
+        env_alias="FMP_API_KEY",
     ),
     # ── LLM ──────────────────────────────────────────────────────────────────
     #
@@ -249,3 +276,13 @@ def registry_fingerprint() -> str:
         f"{k.name}:{k.group.value}:{k.optional}:{k.secret}:{k.validator.value}" for k in REGISTRY
     )
     return hashlib.sha256(material.encode()).hexdigest()[:12]
+
+
+def keys_for_container(service: str) -> list[KeySpec]:
+    """Every key a THIRD-PARTY container needs, and nothing else.
+
+    Empty for a service nobody named, which is the safe direction: a container
+    that should have received a key gets none and says so, rather than every
+    container receiving every secret because a list was easy to widen.
+    """
+    return [s for s in REGISTRY if s.consumed_by == service]

@@ -387,10 +387,22 @@ class OpenBBContextSource:
 
     name = "openbb"
 
-    def __init__(self, base_url: str, *, timeout: float = 15.0, limit: int = 8) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout: float = 15.0,
+        limit: int = 8,
+        provider: str = "fmp",
+    ) -> None:
         self._base = base_url.rstrip("/")
         self._timeout = httpx.Timeout(timeout)
         self._limit = limit
+        # REQUIRED BY THE API, not optional. Omitting it returns 422, which the
+        # caller reports as "no context" - so a missing query parameter looked
+        # exactly like a quiet news day, right down to correctly disabling the
+        # divergence veto for a reason that had nothing to do with the news.
+        self._provider = provider
 
     async def healthy(self) -> bool:
         try:
@@ -429,11 +441,9 @@ class OpenBBContextSource:
         except ProviderError:
             equity = False
         path = "/api/v1/news/company" if equity else "/api/v1/news/world"
-        params = (
-            {"symbol": symbol, "limit": str(self._limit)}
-            if equity
-            else {"limit": str(self._limit)}
-        )
+        params = {"limit": str(self._limit), "provider": self._provider}
+        if equity:
+            params["symbol"] = symbol
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 resp = await client.get(f"{self._base}{path}", params=params)
